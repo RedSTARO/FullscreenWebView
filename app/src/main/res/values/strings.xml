@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RemoteDSH</string>
+    <string name="setup_title">设置网页地址</string>
+    <string name="setup_message">每行输入一个可信的 HTTPS 网址，删除整行即可移除。只有一个可用地址时自动打开，多个可用时由你选择。</string>
+    <string name="choose_address">选择可用地址</string>
+    <string name="setup_routes">已保存 %1$d 条连接：\n%2$s</string>
+    <string name="url_hint">https://dsh.example.com</string>
+    <string name="url_error">请输入有效的 HTTPS 网址。内网主机请使用 192.168.2.5:3081。</string>
+    <string name="save_and_open">保存并连接</string>
+    <string name="change_url">更换网址</string>
+    <string name="terminal_header">&gt; REMOTEDSH / WEBVIEW</string>
+    <string name="terminal_loading">正在打开网页</string>
+    <string name="terminal_target">目标：%1$s</string>
+    <string name="terminal_progress">网页加载进度</string>
+    <string name="terminal_percent">%1$d%%</string>
+    <string name="terminal_connecting">[连接] 正在等待网页响应…</string>
+    <string name="terminal_receiving">[加载] 正在加载网页内容…</string>
+    <string name="terminal_rendering">[渲染] 正在等待页面就绪…</string>
+    <string name="terminal_failed">网页加载失败</string>
+    <string name="terminal_error">[错误] %1$s</string>
+    <string name="terminal_retry">重试</string>
+    <string name="terminal_probe_title">正在检测可用地址</string>
+    <string name="terminal_probe_count">已保存 %1$d 条连接</string>
+    <string name="terminal_probe_status">[测速] 正在并行检测可用线路…</string>
+    <string name="terminal_probe_failure">没有可用地址。请检查网络后重试，或更换网址。</string>
+    <string name="terminal_http_error">服务器暂时无法打开页面（HTTP %1$d）。</string>
+    <string name="terminal_page_timeout">DSH 页面响应超时。</string>
+    <string name="terminal_sign_in">正在返回 DSH 登录页。</string>
+    <string name="terminal_unverified_redirect">该线路重定向到了未经验证的地址。</string>
+    <string name="race_again">重新检测已保存的地址</string>
+    <string name="manual_pair">手动打开已保存的入口并重新配对</string>
+    <string name="exit_app">退出应用</string>
+    <string name="terminal_download">目标地址返回的是文件，无法作为网页显示。</string>
+    <string name="download_started">已加入系统下载队列</string>
+    <string name="download_failed">下载失败</string>
+    <string name="download_unsupported">此下载链接暂不支持</string>
+    <string name="download_in_progress">正在下载</string>
+    <string name="download_saved">文件已保存到下载目录</string>
+    <string name="download_busy">下载任务过多，请稍后重试</string>
+    <string name="download_sign_in">登录已失效或无下载权限，请登录后重试</string>
+    <string name="download_too_large">网页生成的文件太大，无法保存</string>
+    <string name="file_picker_unavailable">无法打开系统文件选择器</string>
+    <string name="file_picker_unreadable">无法读取所选文件，请重新选择</string>
+</resources>

@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- An opaque overlay covers the WebView until it is ready to draw. -->
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    tools:ignore="Overdraw"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/terminal_background"
+    android:clickable="true"
+    android:fillViewport="true"
+    android:focusable="true"
+    android:padding="24dp"
+    android:visibility="gone">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="vertical">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:fontFamily="monospace"
+            android:letterSpacing="0.12"
+            android:text="@string/terminal_header"
+            android:textColor="@color/terminal_green"
+            android:textSize="13sp" />
+
+        <TextView
+            android:id="@+id/load_title"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:fontFamily="monospace"
+            android:textColor="#E8F4EE"
+            android:textSize="24sp" />
+
+        <TextView
+            android:id="@+id/load_target"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:ellipsize="middle"
+            android:fontFamily="monospace"
+            android:maxLines="1"
+            android:textColor="#A7BDB3"
+            android:textSize="14sp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <ProgressBar
+                android:id="@+id/load_progress"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:contentDescription="@string/terminal_progress"
+                android:indeterminate="false"
+                android:max="100"
+                android:progressBackgroundTint="#293B34"
+                android:progressTint="@color/terminal_green" />
+
+            <TextView
+                android:id="@+id/load_percent"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="12dp"
+                android:fontFamily="monospace"
+                android:gravity="end"
+                android:importantForAccessibility="no"
+                android:minEms="4"
+                android:textColor="@color/terminal_green"
+                android:textSize="14sp" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/load_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:accessibilityLiveRegion="polite"
+            android:fontFamily="monospace"
+            android:textColor="#A7BDB3"
+            android:textSize="14sp" />
+
+        <Button
+            android:id="@+id/load_retry"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:backgroundTint="#203A30"
+            android:fontFamily="monospace"
+            android:text="@string/terminal_retry"
+            android:textColor="@color/terminal_green"
+            android:visibility="gone" />
+
+        <Button
+            android:id="@+id/load_settings"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:backgroundTint="#203A30"
+            android:fontFamily="monospace"
+            android:text="@string/change_url"
+            android:textColor="@color/terminal_green"
+            android:visibility="gone" />
+    </LinearLayout>
+</ScrollView>

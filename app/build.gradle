@@ -1,0 +1,30 @@
+plugins {
+    id 'com.android.application' version '8.13.2'
+}
+
+android {
+    namespace 'com.fullscreenwebview.viewer'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'com.fullscreenwebview.viewer'
+        minSdk 24
+        targetSdk 36
+        versionCode 4
+        versionName '1.3.0'
+        testInstrumentationRunner 'com.fullscreenwebview.viewer.HttpsProbe'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'androidx.webkit:webkit:1.14.0'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20231013'
+    testImplementation 'com.squareup.okhttp3:mockwebserver:4.12.0'
+}

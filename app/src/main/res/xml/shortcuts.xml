@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="change_url" android:enabled="true"
+        android:icon="@drawable/ic_remotedsh" android:shortcutShortLabel="@string/change_url">
+        <intent android:action="com.fullscreenwebview.viewer.CHANGE_URL"
+            android:targetPackage="com.fullscreenwebview.viewer"
+            android:targetClass="com.fullscreenwebview.viewer.ConnectionShortcutActivity" />
+    </shortcut>
+</shortcuts>
