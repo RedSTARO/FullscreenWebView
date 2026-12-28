@@ -39,8 +39,11 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.IOException;
+import java.security.GeneralSecurityException;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -89,6 +92,9 @@ public final class MainActivity extends Activity {
     private boolean started;
     private boolean committed;
     private BlobDownloads blobDownloads;
+    private DevicePanel devicePanel;
+    private DevicePage devicePage;
+    private final Map<String, DeviceTransport.Session> sessions = new HashMap<>();
     private View video;
     private WebChromeClient.CustomViewCallback videoCallback;
 
@@ -102,9 +108,12 @@ public final class MainActivity extends Activity {
                 !preferences.getBoolean(LAN_MIGRATED, false));
         seedUrl = addresses.entries.keySet().iterator().next();
         connections = addresses.entries.get(seedUrl);
-        persistAddresses();
+        // The built-in fallback is only a suggestion on a fresh install, never an opt-in.
+        if (!urls.isEmpty()) persistAddresses();
         fileChooser = new WebFileChooser(this);
         microphone = new WebMicrophone(this);
+        devicePanel = new DevicePanel(this, preferences, this::openDevice);
+        devicePanel.onForget(this::forgetDevice);
         root = new FrameLayout(this);
         loadingTerminal = new LoadingTerminal(this, root, this::retry, this::showSetup);
         setContentView(root);
@@ -113,7 +122,8 @@ public final class MainActivity extends Activity {
                     android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
                     () -> { if (!handleBack()) finish(); });
         }
-        if (consumeSetupIntent(getIntent()) || seedUrl == null
+        if (consumeSetupIntent(getIntent()) || urls.isEmpty() || devicePanel.hasDevices()
+                || preferences.getBoolean("choose_device", false)
                 || (state != null && state.getBoolean("showSetup"))) showSetup();
         else startSavedConnection();
     }
@@ -123,7 +133,7 @@ public final class MainActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         if (consumeSetupIntent(intent) || seedUrl == null) showSetup();
-        else if (setup != null) leaveSetup();
+        else if (setup != null && !devicePanel.hasDevices() && webView != null) leaveSetup();
     }
 
     private static boolean consumeSetupIntent(Intent intent) {
@@ -144,6 +154,8 @@ public final class MainActivity extends Activity {
         microphone.discard();
         cancelSelection();
         cancelDiscovery();
+        // Never manage, switch or revoke an imported identity underneath an active page.
+        if (devicePage != null) destroyWebView();
         if (webView == null) loadingTerminal.hide();
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -163,14 +175,16 @@ public final class MainActivity extends Activity {
 
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
+        form.setFocusableInTouchMode(true);
         FrameLayout.LayoutParams layout = new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER);
         center.addView(form, layout);
+        devicePanel.attach(form);
 
         TextView title = new TextView(this);
         title.setText(R.string.setup_title);
-        title.setTextSize(24);
+        title.setTextSize(20);
         title.setTextColor(0xff152332);
-        form.addView(title);
+        addSpacing(form, title, 28);
 
         TextView message = new TextView(this);
         String direct = "https://192.168.2.5:3081";
@@ -187,6 +201,7 @@ public final class MainActivity extends Activity {
         address.setMinLines(3);
         address.setGravity(Gravity.TOP | Gravity.START);
         address.setHint(WebAddress.LAN_ORIGIN);
+        address.setContentDescription(getText(R.string.device_address_label));
         address.setText(android.text.TextUtils.join("\n", addresses.entries.keySet()));
         address.setSelection(address.length());
         addSpacing(form, address, 16);
@@ -205,6 +220,7 @@ public final class MainActivity extends Activity {
             seedUrl = addresses.entries.keySet().iterator().next();
             connections = addresses.entries.get(seedUrl);
             persistAddresses();
+            preferences.edit().remove("choose_device").apply();
             startSavedConnection();
         });
         Set<String> origins = new java.util.LinkedHashSet<>();
@@ -248,7 +264,7 @@ public final class MainActivity extends Activity {
                 | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
         updateFullscreen();
         scroll.requestApplyInsets();
-        address.requestFocus();
+        form.requestFocus();
     }
 
     private void addSpacing(LinearLayout form, View field, int topDp) {
@@ -358,6 +374,7 @@ public final class MainActivity extends Activity {
     }
 
     private void syncConnections(WebView view, String page) {
+        if (devicePage != null) return; // Imported roots never participate in legacy pairing or probes.
         String origin = WebAddress.origin(page);
         if (!committed || setup != null || origin == null || !origin.equals(WebAddress.origin(view.getUrl()))
                 || !origin.equals(openedOrigin)
@@ -412,7 +429,8 @@ public final class MainActivity extends Activity {
     }
 
     private void retry() {
-        if (webView == null || autoOpening || openingStableRoot) startSavedConnection();
+        if (devicePage != null) openDevice(devicePage.device);
+        else if (webView == null || autoOpening || openingStableRoot) startSavedConnection();
         else if (loadingUrl != null) loadPage(loadingUrl);
     }
 
@@ -442,6 +460,10 @@ public final class MainActivity extends Activity {
         if (network.equals(lastWifi)) return;
         boolean changed = lastWifi != null;
         lastWifi = network;
+        if (devicePage != null) {
+            if (changed && activePage() != null) Toast.makeText(this, R.string.device_wifi_changed, Toast.LENGTH_LONG).show();
+            return;
+        }
         if (setup != null || !addresses.singleStableRoot()) return;
         if (lanRetry.waiting()) {
             lanRetry.reset();
@@ -460,7 +482,26 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void forgetDevice(String id) {
+        preferences.edit().putBoolean("choose_device", true).apply();
+        DeviceTransport.Session session = sessions.remove(id);
+        if (session != null) session.clear();
+        android.webkit.WebStorage.getInstance().deleteOrigin(DevicePage.origin(id));
+    }
+
+    private void openDevice(TrustedDevice device) {
+        if (isFinishing() || isDestroyed()) return;
+        cancelLanRetry();
+        open(DevicePage.origin(device.id), false, false, device);
+    }
+
     private void open(String url, boolean pairingAllowed, boolean fromRace) {
+        open(url, pairingAllowed, fromRace, null);
+    }
+
+    private String target(String url) { return devicePage == null ? url : devicePage.device.origin; }
+
+    private void open(String url, boolean pairingAllowed, boolean fromRace, TrustedDevice device) {
         if (WebAddress.origin(url) == null) {
             showSetup();
             return;
@@ -483,8 +524,30 @@ public final class MainActivity extends Activity {
         webView.getSettings().setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         webView.getSettings().setUseWideViewPort(true);
         webView.getSettings().setLoadWithOverviewMode(true);
+        if (device != null) {
+            try {
+                DeviceTransport.Session session = sessions.computeIfAbsent(device.id,
+                        ignored -> new DeviceTransport.Session(device.origin, device.ca));
+                devicePage = new DevicePage(currentView, device, session);
+                url = devicePage.startUrl();
+            } catch (IOException | GeneralSecurityException | RuntimeException failure) {
+                int message = failure instanceof GeneralSecurityException || failure instanceof IllegalArgumentException
+                        ? R.string.device_tls_error : R.string.device_webview_old;
+                destroyWebView();
+                showSetup();
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+                return;
+            }
+        }
+        // Capture this view's immutable routing decision, even in a delayed IO-thread callback.
+        DevicePage page = devicePage;
         blobDownloads = BlobDownloads.install(webView, WebDownloads.origin(Uri.parse(url)));
         webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                return page == null ? null : page.intercept(request);
+            }
+
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 if (view != webView || startupNavigationPaused) return;
@@ -506,7 +569,7 @@ public final class MainActivity extends Activity {
                 if (view != webView || startupNavigationPaused || !loadingTerminal.isLoading()) return;
                 if (!url.equals(loadingUrl) && !url.equals(view.getUrl())) return;
                 syncConnections(view, url);
-                loadingTerminal.setTarget(url);
+                loadingTerminal.setTarget(target(url));
                 loadingTerminal.updateProgress(100);
                 // A finished load is not necessarily ready to draw on the next frame yet.
                 view.postVisualStateCallback(loadId, new WebView.VisualStateCallback() {
@@ -524,15 +587,22 @@ public final class MainActivity extends Activity {
                 if (view != webView || startupNavigationPaused || !request.isForMainFrame()
                         || (!autoOpening && !loadingTerminal.isLoading())) return;
                 loadingUrl = request.getUrl().toString();
-                loadingTerminal.setTarget(loadingUrl);
+                loadingTerminal.setTarget(target(loadingUrl));
                 boolean retryable = LanRetry.isTransient(request.getMethod(), loadingUrl, error.getErrorCode());
                 pageLoadFailed(view, error.getDescription(), retryable);
             }
 
             @Override
             public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse response) {
-                if (view != webView || !autoOpening || startupNavigationPaused || !request.isForMainFrame()) return;
+                if (view != webView || startupNavigationPaused || !request.isForMainFrame()) return;
                 int code = response.getStatusCode();
+                if (page != null) {
+                    pageLoadFailed(view, code == DevicePage.TLS_FAILURE ? getText(R.string.device_tls_error)
+                            : code == DevicePage.NETWORK_FAILURE ? getText(R.string.device_connect_error)
+                            : getString(R.string.terminal_http_error, code));
+                    return;
+                }
+                if (!autoOpening) return;
                 String url = request.getUrl().toString();
                 if (code == 401 && !initialSignInRedirectTried
                         && !WebAddress.isRootPage(url) && !WebAddress.isDshLoginPage(url)) {
@@ -558,7 +628,7 @@ public final class MainActivity extends Activity {
                 if (view != webView || startupNavigationPaused) return true;
                 String url = request.getUrl().toString();
                 boolean opening = request.isForMainFrame() && (autoOpening || loadingTerminal.isLoading());
-                if (!WebAddress.allowsNavigation(openedOrigin, url, opening)) {
+                if (page != null ? !page.canNavigate(url) : !WebAddress.allowsNavigation(openedOrigin, url, opening)) {
                     if (opening) pageLoadFailed(view, getText(R.string.terminal_unverified_redirect));
                     return true;
                 }
@@ -568,7 +638,7 @@ public final class MainActivity extends Activity {
                     microphone.discard();
                     if (request.isRedirect() && loadingTerminal.isLoading()) {
                         loadingUrl = url;
-                        loadingTerminal.setTarget(url);
+                        loadingTerminal.setTarget(target(url));
                     }
                 }
                 return false;
@@ -623,12 +693,14 @@ public final class MainActivity extends Activity {
                 if (currentView.getUrl() != null) hideLoading();
                 else loadingTerminal.showError(getText(R.string.terminal_download));
             }
-            if (WebAddress.allowsNavigation(openedOrigin, downloadUrl, false)) {
+            if (page != null) {
+                page.download(downloadUrl, disposition, mimeType);
+            } else if (WebAddress.allowsNavigation(openedOrigin, downloadUrl, false)) {
                 WebDownloads.start(currentView, downloadUrl, userAgent, disposition, mimeType);
             }
         });
         root.addView(webView, 0, new FrameLayout.LayoutParams(-1, -1));
-        if (fromRace || openingStableRoot) {
+        if (fromRace || openingStableRoot || page != null) {
             pageDeadline = () -> {
                 if (currentView == webView && loadingTerminal.isLoading() && !isFinishing()) {
                     pageLoadFailed(currentView, getText(R.string.terminal_page_timeout), openingStableRoot);
@@ -655,6 +727,11 @@ public final class MainActivity extends Activity {
         committed = false;
         microphone.discard();
         cancelPageDeadline();
+        if (devicePage != null) {
+            startupNavigationPaused = true;
+            loadingTerminal.showError(description);
+            return;
+        }
         if (openingStableRoot) {
             startupNavigationPaused = true;
             if (retryable) lanFailed();
@@ -687,7 +764,7 @@ public final class MainActivity extends Activity {
         cancelDiscovery();
         loadId++;
         loadingUrl = url;
-        loadingTerminal.show(url);
+        loadingTerminal.show(target(url));
         webView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
     }
 
@@ -703,6 +780,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (devicePanel.onResult(requestCode, resultCode, data)) return;
         if (!fileChooser.handleResult(requestCode, resultCode, data)) {
             super.onActivityResult(requestCode, resultCode, data);
         }
@@ -762,6 +840,7 @@ public final class MainActivity extends Activity {
 
     private void closeSetup() {
         if (setup != null) {
+            devicePanel.close();
             getSystemService(InputMethodManager.class).hideSoftInputFromWindow(setup.getWindowToken(), 0);
             root.removeView(setup);
             setup = null;
@@ -827,7 +906,9 @@ public final class MainActivity extends Activity {
 
     private boolean handleBack() {
         if (video != null) hideVideo();
+        else if (setup != null && webView == null) return false;
         else if (setup != null && seedUrl != null) leaveSetup();
+        else if (devicePage != null && (startupNavigationPaused || loadingTerminal.isLoading())) showSetup();
         else if (webView != null && webView.canGoBack()) {
             microphone.discard();
             webView.goBack();
@@ -846,12 +927,16 @@ public final class MainActivity extends Activity {
         fileChooser.cancel();
         microphone.discard();
         committed = false;
+        if (devicePage != null) {
+            devicePage.close();
+            devicePage = null;
+        }
         if (blobDownloads != null) {
             blobDownloads.close();
             blobDownloads = null;
         }
         obsolete.stopLoading();
-        ((ViewGroup) obsolete.getParent()).removeView(obsolete);
+        if (obsolete.getParent() instanceof ViewGroup) ((ViewGroup) obsolete.getParent()).removeView(obsolete);
         obsolete.destroy();
     }
 
@@ -860,6 +945,9 @@ public final class MainActivity extends Activity {
         cancelSelection();
         routeSelection.shutdownNow();
         destroyWebView();
+        devicePanel.close();
+        for (DeviceTransport.Session session : sessions.values()) session.clear();
+        sessions.clear();
         super.onDestroy();
     }
 }

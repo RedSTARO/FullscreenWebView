@@ -1,8 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">RemoteDSH</string>
-    <string name="setup_title">设置网页地址</string>
-    <string name="setup_message">本地自动发现（mDNS）：\n%1$s\n跨网段也可登录，但可能无法自动发现。若主机的当前 IP 匹配，可手动使用：\n%2$s\n每行填写一个可信的 HTTPS 网址。</string>
+    <string name="setup_title">原有网址</string>
+    <string name="setup_message">这里使用内置证书或系统信任的 HTTPS 网址，每行一个。导入证书后，请从上方设备列表连接。\n\n内置入口：%1$s\n仅当 IP 与主机一致时可用：\n%2$s</string>
+    <string name="device_webview_old">此设备的 WebView 不支持安全连接通道。请更新 Android 系统 WebView 或 Chrome 后再试。</string>
+    <string name="device_tls_error">无法验证这台设备的证书。请核对主机地址、CA 指纹、证书有效期和手机时间。</string>
+    <string name="device_connect_error">无法连接。请确认主机已开启远程访问；若 .local 无法解析，可在设备详情中改用主机当前的内网 IP。</string>
+    <string name="device_wifi_changed">网络已切换。如连接中断，请返回设备列表再连接。</string>
+    <string name="device_address_label">原有 HTTPS 网址，每行一个</string>
     <string name="choose_address">选择可用地址</string>
     <string name="setup_routes">已保存 %1$d 条连接：\n%2$s</string>
     <string name="url_error">请输入有效的 HTTPS 网址。RemoteDSH 内网入口必须使用 3081 端口。</string>

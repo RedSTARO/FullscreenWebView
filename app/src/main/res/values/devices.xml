@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="device_title">#152332</color>
+    <color name="device_body">#4A5660</color>
+    <color name="device_warning">#AB2727</color>
+    <color name="device_divider">#CBD5DF</color>
+
+    <string name="device_title">我的主机</string>
+    <string name="device_intro">从主机「设置 → 远程网页控制」下载 CA 证书，再在这里导入。证书只用于本应用内对应的主机，不会安装到系统。</string>
+    <string name="device_import">导入证书</string>
+    <string name="device_reading">正在检查证书…</string>
+    <string name="device_loading">正在读取主机列表…</string>
+    <string name="device_invalid">请选择一份有效的 RemoteDSH 根 CA 证书（DER 或 PEM，最大 16 KB），不能包含私钥或其他证书。</string>
+    <string name="device_duplicate">这份证书已导入。如需更换地址，请在原主机的「详情」中修改。</string>
+    <string name="device_changed">主机记录已更改，请在列表中重新选择。</string>
+    <string name="device_expired">证书已过期，无法连接。请核对手机时间或从主机获取新证书。</string>
+    <string name="device_too_early">证书尚未生效，无法连接。请核对手机和主机的时间。</string>
+    <string name="device_short_id">证书编号：%1$s</string>
+    <string name="device_valid_until">证书有效期至 %1$s</string>
+    <string name="device_connect">连接</string>
+    <string name="device_edit">详情</string>
+    <string name="device_remove">移除</string>
+    <string name="device_action">%1$s：主机「%2$s」，证书编号 %3$s</string>
+    <string name="device_remove_title">移除主机？</string>
+    <string name="device_remove_message">%1$s\n%2$s\n证书编号：%3$s\n\n仅撤销此条导入信任并清除它的登录状态，不影响原有网址和内置证书。</string>
+    <string name="device_edit_title">设备详情</string>
+    <string name="device_name">主机名称</string>
+    <string name="device_bad_name">请输入 1 至 %1$d 个字符的名称，不要包含换行或控制符。</string>
+    <string name="device_address">主机地址</string>
+    <string name="device_bad_address">请使用这份证书对应的 .local 地址，或 https://内网IPv4:3081。不要添加路径或参数。</string>
+    <string name="device_address_help">Wi-Fi 自动寻址可用 .local。固定 IP 主机必须改用实际的内网地址，例如 https://192.168.1.8:3081。跨网段时也建议使用 IP。</string>
+    <string name="device_address_reset">填入此证书的 .local 地址</string>
+    <string name="device_edit_help">可在这里修改名称和地址。更改地址会清除这台主机的登录状态，仅改名不受影响。</string>
+    <string name="device_fingerprint">SHA-256 指纹</string>
+    <string name="device_compare">请在主机「设置 → 远程网页控制 → 本机 CA 证书」核对全部 32 组指纹。只要有一组不同，就请取消。</string>
+    <string name="device_verified">我已核对，完整指纹一致</string>
+    <string name="device_trust">信任并保存</string>
+    <string name="device_save">保存</string>
+</resources>
