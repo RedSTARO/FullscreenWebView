@@ -61,7 +61,7 @@ final class DshTransport {
             }
         }
         // A pre-migration cookie on our LAN host may have been set over HTTP.
-        return WebAddress.LAN_ORIGIN.equals(WebAddress.rootOrigin(origin)) ? null : legacy;
+        return WebAddress.isLanOrigin(origin) ? null : legacy;
     }
 
     static Call discovery(String origin, String cookie) {

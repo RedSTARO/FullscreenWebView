@@ -122,6 +122,10 @@ public class DshTransportTest {
         assertEquals(HOST_SESSION, DshTransport.sessionCookie(other, HOST_SESSION + "; " + SESSION));
         assertEquals(SESSION, DshTransport.sessionCookie(other, SESSION));
         assertNull(DshTransport.sessionCookie(lan, SESSION));
+        assertNull(DshTransport.sessionCookie("https://192.168.2.5:3081", SESSION));
+        if (!BuildConfig.EXTRA_LAN_IP.isEmpty()) {
+            assertNull(DshTransport.sessionCookie("https://" + BuildConfig.EXTRA_LAN_IP + ":3081", SESSION));
+        }
         assertNull(DshTransport.sessionCookie(lan, HOST_SESSION + "X"));
         assertNull(DshTransport.sessionCookie(lan, HOST_SESSION.substring(0, HOST_SESSION.length() - 1)));
         assertNull(DshTransport.sessionCookie(lan, "prefix" + HOST_SESSION));

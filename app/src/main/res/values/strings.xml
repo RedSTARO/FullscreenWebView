@@ -2,11 +2,13 @@
 <resources>
     <string name="app_name">RemoteDSH</string>
     <string name="setup_title">设置网页地址</string>
-    <string name="setup_message">每行输入一个可信的 HTTPS 网址，删除整行即可移除。只有一个可用地址时自动打开，多个可用时由你选择。</string>
+    <string name="setup_message">本地自动发现（mDNS）：\n%1$s\n跨网段也可登录，但可能无法自动发现。若主机的当前 IP 匹配，可手动使用：\n%2$s\n每行填写一个可信的 HTTPS 网址。</string>
     <string name="choose_address">选择可用地址</string>
     <string name="setup_routes">已保存 %1$d 条连接：\n%2$s</string>
-    <string name="url_hint">https://dsh.example.com</string>
-    <string name="url_error">请输入有效的 HTTPS 网址。内网主机请使用 192.168.2.5:3081。</string>
+    <string name="url_error">请输入有效的 HTTPS 网址。RemoteDSH 内网入口必须使用 3081 端口。</string>
+    <string name="lan_retry">暂时连不上主机，%1$d 秒后重试。请确认主机已开启远程访问。</string>
+    <string name="lan_failed">请检查主机地址和网络连接。mDNS 仅用于本地发现；跨网段或 .local 不可用时，点「更换网址」查看已配置的 IP 入口。</string>
+    <string name="lan_wifi_changed">换网后如断线，长按图标 → 更换网址 → 保存并连接。</string>
     <string name="save_and_open">保存并连接</string>
     <string name="change_url">更换网址</string>
     <string name="terminal_header">&gt; REMOTEDSH / WEBVIEW</string>

@@ -10,7 +10,8 @@ import java.util.regex.Pattern;
 import okhttp3.HttpUrl;
 
 final class WebAddress {
-    static final String LAN_ORIGIN = "https://192.168.2.5:3081";
+    private static final String LAN_HOST = "remotedsh-9e3d5b406ffd.local";
+    static final String LAN_ORIGIN = "https://" + LAN_HOST + ":3081";
     private static final Pattern SCHEME = Pattern.compile("^[A-Za-z][A-Za-z0-9+.-]*://.*", Pattern.DOTALL);
 
     private WebAddress() {}
@@ -37,9 +38,19 @@ final class WebAddress {
         return httpsOrigin(parse(url));
     }
 
+    private static boolean isLanHost(String host) {
+        return LAN_HOST.equalsIgnoreCase(host) || "192.168.2.5".equals(host)
+                || (!BuildConfig.EXTRA_LAN_IP.isEmpty() && BuildConfig.EXTRA_LAN_IP.equals(host));
+    }
+
+    static boolean isLanOrigin(String origin) {
+        URI uri = parse(origin);
+        return uri != null && isLanHost(uri.getHost()) && httpsOrigin(uri) != null;
+    }
+
     private static String httpsOrigin(URI uri) {
         if (uri == null || !"https".equalsIgnoreCase(uri.getScheme())) return null;
-        if ("192.168.2.5".equals(uri.getHost()) && uri.getPort() != 3081) return null;
+        if (isLanHost(uri.getHost()) && uri.getPort() != 3081) return null;
         return origin(uri);
     }
 
@@ -87,6 +98,7 @@ final class WebAddress {
                     || host == null || host.contains("%")
                     || uri.getRawUserInfo() != null || uri.getRawAuthority().endsWith(":")
                     || uri.getPort() == 0 || uri.getPort() > 65535) return null;
+            if (host.endsWith(".") && isLanHost(host.substring(0, host.length() - 1))) return null;
             return uri;
         } catch (URISyntaxException e) {
             return null;

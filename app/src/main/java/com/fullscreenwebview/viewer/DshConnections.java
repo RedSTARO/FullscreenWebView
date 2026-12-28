@@ -66,8 +66,8 @@ final class DshConnections {
     DshConnections retaining(DshConnections previous, String seed, String connectedOrigin) {
         Set<String> merged = new LinkedHashSet<>();
         String seedOrigin = WebAddress.origin(seed);
-        if (WebAddress.LAN_ORIGIN.equals(seedOrigin)) {
-            // This gateway has one certified address. Old and newly advertised aliases are not fallbacks.
+        if (WebAddress.isLanOrigin(seedOrigin)) {
+            // A LAN seed remains its own origin even when the server advertises both DNS and IP.
             return new DshConnections(probeKey, Collections.singletonList(seedOrigin));
         }
         add(merged, seedOrigin);

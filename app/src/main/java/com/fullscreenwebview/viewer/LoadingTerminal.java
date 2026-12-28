@@ -70,8 +70,6 @@ final class LoadingTerminal {
     }
 
     void showProbeFailure() {
-        progressBar.setIndeterminate(false);
-        progressBar.setProgress(0);
         showError(overlay.getResources().getText(R.string.terminal_probe_failure));
     }
 
@@ -109,6 +107,9 @@ final class LoadingTerminal {
     }
 
     void showError(CharSequence description) {
+        progressBar.setIndeterminate(false);
+        progressBar.setProgress(0);
+        percent.setVisibility(View.GONE);
         title.setText(R.string.terminal_failed);
         status.setText(overlay.getResources().getString(R.string.terminal_error, description));
         statusRes = 0;

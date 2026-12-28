@@ -79,7 +79,7 @@ public class DshConnectionsTest {
     @Test
     public void migratesPairedHttpLanWithoutItsTokenOrAnyFallback() throws Exception {
         String old = "http://192.168.2.5:3081";
-        String https = WebAddress.LAN_ORIGIN;
+        String https = "https://192.168.2.5:3081";
         String json = manifest(KEY, List.of(old, "http://192.168.1.2:3081", "https://alias.example"));
         SavedAddresses saved = SavedAddresses.restore(old + "/room/%2B?%74oken=old&n=7#s",
                 origin -> old.equals(origin) ? json : null);
@@ -96,7 +96,7 @@ public class DshConnectionsTest {
     @Test
     public void preferHttpsPairAndPreserveIndependentManualAddresses() throws Exception {
         String old = "http://192.168.2.5:3081";
-        String https = WebAddress.LAN_ORIGIN;
+        String https = "https://192.168.2.5:3081";
         String site = "https://dsh.example.com:8443";
         String alias = "https://alias.example";
         String oldJson = manifest(KEY, List.of(old));
@@ -132,7 +132,70 @@ public class DshConnectionsTest {
         assertNull(WebAddress.normalize("https://192.168.2.5:8080"));
         assertNull(WebAddress.origin("https://192.168.2.5"));
         assertNull(SavedAddresses.parse("http://example.com", new SavedAddresses()));
-        assertEquals(WebAddress.LAN_ORIGIN, WebAddress.normalize("192.168.2.5:3081"));
+        assertEquals("https://192.168.2.5:3081", WebAddress.normalize("192.168.2.5:3081"));
+    }
+
+    private static List<String> lanIps() {
+        List<String> ips = new ArrayList<>(List.of("192.168.2.5"));
+        if (!BuildConfig.EXTRA_LAN_IP.isEmpty()) ips.add(BuildConfig.EXTRA_LAN_IP);
+        return ips;
+    }
+
+    @Test
+    public void upgradeOnlyMovesSingleBareIpRootsWithoutCopyingPairOrParameters() throws Exception {
+        String stable = "https://remotedsh-9e3d5b406ffd.local:3081";
+        assertEquals(stable, WebAddress.LAN_ORIGIN);
+        for (String host : lanIps()) {
+            String ip = "https://" + host + ":3081";
+            for (String old : List.of(ip, ip + "/", "http://" + host + ":3081", host + ":3081/")) {
+                SavedAddresses upgraded = SavedAddresses.restore(old, key -> { throw new AssertionError(); }, true);
+                assertEquals(Collections.singletonMap(stable, null), upgraded.entries);
+                assertTrue(upgraded.singleStableRoot());
+            }
+            for (String suffix : List.of("/room", "/?token=secret", "?id=4", "#notes", "/?", "/#")) {
+                assertEquals(Collections.singletonMap(ip + suffix, null),
+                        SavedAddresses.restore(ip + suffix, key -> null, true).entries);
+            }
+            String pair = manifest(KEY, List.of(ip, stable));
+            SavedAddresses multiple = SavedAddresses.restore(ip + "\nhttps://site.example", key -> pair, true);
+            assertEquals(List.of(ip, "https://site.example"), List.copyOf(multiple.entries.keySet()));
+            SavedAddresses manual = SavedAddresses.restore(ip, key -> pair, false);
+            assertFalse(manual.singleStableRoot());
+            assertEquals(List.of(ip), manual.pairFor(ip).origins);
+            assertNull(manual.pairFor(stable));
+        }
+        String pair = manifest(KEY, List.of(stable));
+        SavedAddresses paired = SavedAddresses.restore(stable, key -> pair, true);
+        assertEquals(KEY, paired.pairFor(stable).probeKey);
+        assertTrue(paired.singleStableRoot());
+        for (String suffix : List.of("?token=x", "#draft", "/other")) {
+            assertFalse(SavedAddresses.restore(stable + suffix, key -> null, false).singleStableRoot());
+        }
+    }
+
+    @Test
+    public void lanHostsHaveNoOtherPortsOrAutomaticAlternates() throws Exception {
+        List<String> hosts = lanIps();
+        hosts.add("remotedsh-9e3d5b406ffd.local");
+        List<String> routes = new ArrayList<>(List.of("https://example.com"));
+        for (String host : hosts) routes.add("https://" + host + ":3081");
+        DshConnections advertised = DshConnections.parse(manifest(KEY, routes));
+        for (String host : hosts) {
+            String origin = "https://" + host + ":3081";
+            assertTrue(WebAddress.isLanOrigin(origin));
+            assertEquals(origin, WebAddress.normalize(host + ":3081"));
+            assertNull(WebAddress.normalize(host + ":3080"));
+            assertNull(WebAddress.normalize(host));
+            assertNull(WebAddress.normalize("http://" + host + ":3081"));
+            assertNull(WebAddress.normalize("https://" + host + ".:8080"));
+            assertEquals(List.of(origin), advertised.retaining(null, origin, origin).origins);
+            SavedAddresses addresses = new SavedAddresses();
+            addresses.entries.put(origin, advertised);
+            assertTrue(addresses.targets(Collections.singleton(origin)).isEmpty());
+        }
+        assertNull(WebAddress.normalize("HTTPS://REMOTEDSH-9E3D5B406FFD.LOCAL:8080"));
+        assertFalse(WebAddress.isLanOrigin("https://other.local:3081"));
+        assertEquals("https://example.com:8443", WebAddress.normalize("example.com:8443"));
     }
 
     @Test

@@ -5,6 +5,9 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -33,6 +36,7 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.IOException;
 import java.util.HashSet;
@@ -50,6 +54,7 @@ public final class MainActivity extends Activity {
     static final String CHANGE_URL = "com.fullscreenwebview.viewer.CHANGE_URL";
     private static final String URL_KEY = "url";
     private static final String CONNECTIONS_KEY = "dsh_connections_v1";
+    private static final String LAN_MIGRATED = "stable_lan_v1";
     private static final long INITIAL_PAGE_TIMEOUT_MS = 12_000;
 
     private final ExecutorService routeSelection = Executors.newSingleThreadExecutor();
@@ -62,6 +67,11 @@ public final class MainActivity extends Activity {
     private Future<?> selection;
     private Call discovery;
     private Runnable pageDeadline;
+    private final LanRetry lanRetry = new LanRetry();
+    private final Runnable reconnect = this::retryFailedLan;
+    private ConnectivityManager.NetworkCallback networkCallback;
+    private Network lastWifi;
+    private boolean openingStableRoot;
     private long selectionId;
     private String openedOrigin;
     private boolean allowPairing;
@@ -88,7 +98,8 @@ public final class MainActivity extends Activity {
         preferences = getSharedPreferences("settings", MODE_PRIVATE);
         String urls = preferences.getString("addresses", preferences.getString(URL_KEY, ""));
         addresses = SavedAddresses.restore(urls, origin -> preferences.getString(
-                preferences.contains("addresses") ? "pair:" + origin : CONNECTIONS_KEY, null));
+                preferences.contains("addresses") ? "pair:" + origin : CONNECTIONS_KEY, null),
+                !preferences.getBoolean(LAN_MIGRATED, false));
         seedUrl = addresses.entries.keySet().iterator().next();
         connections = addresses.entries.get(seedUrl);
         persistAddresses();
@@ -129,6 +140,7 @@ public final class MainActivity extends Activity {
 
     private void showSetup() {
         if (setup != null) return;
+        cancelLanRetry();
         microphone.discard();
         cancelSelection();
         cancelDiscovery();
@@ -161,7 +173,10 @@ public final class MainActivity extends Activity {
         form.addView(title);
 
         TextView message = new TextView(this);
-        message.setText(R.string.setup_message);
+        String direct = "https://192.168.2.5:3081";
+        if (!BuildConfig.EXTRA_LAN_IP.isEmpty()) direct += "\nhttps://" + BuildConfig.EXTRA_LAN_IP + ":3081";
+        message.setText(getString(R.string.setup_message, WebAddress.LAN_ORIGIN, direct));
+        message.setTextIsSelectable(true);
         message.setTextSize(16);
         message.setTextColor(0xff4a5660);
         addSpacing(form, message, 10);
@@ -171,7 +186,7 @@ public final class MainActivity extends Activity {
                 | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         address.setMinLines(3);
         address.setGravity(Gravity.TOP | Gravity.START);
-        address.setHint(R.string.url_hint);
+        address.setHint(WebAddress.LAN_ORIGIN);
         address.setText(android.text.TextUtils.join("\n", addresses.entries.keySet()));
         address.setSelection(address.length());
         addSpacing(form, address, 16);
@@ -253,6 +268,7 @@ public final class MainActivity extends Activity {
     }
 
     private void startSavedConnection() {
+        cancelLanRetry();
         failedOrigins.clear();
         selectRoute();
     }
@@ -267,7 +283,8 @@ public final class MainActivity extends Activity {
             DshConnections pair = addresses.entries.get(url);
             if (pair != null) editor.putString("pair:" + WebAddress.origin(url), pair.toJson());
         }
-        editor.putString("addresses", android.text.TextUtils.join("\n", addresses.entries.keySet())).apply();
+        editor.putString("addresses", android.text.TextUtils.join("\n", addresses.entries.keySet()))
+                .putBoolean(LAN_MIGRATED, true).apply();
     }
 
     private void selectRoute() {
@@ -291,7 +308,10 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (requestId != selectionId || isFinishing() || isDestroyed()) return;
                     selection = null;
-                    if (available.isEmpty()) loadingTerminal.showProbeFailure();
+                    if (available.isEmpty() && addresses.singleStableRoot()) {
+                        loadingTerminal.setTarget(WebAddress.LAN_ORIGIN);
+                        lanFailed();
+                    } else if (available.isEmpty()) loadingTerminal.showProbeFailure();
                     else if (available.size() == 1) enter(available.get(0));
                     else choose(available);
                 });
@@ -392,8 +412,44 @@ public final class MainActivity extends Activity {
     }
 
     private void retry() {
-        if (webView == null || autoOpening) startSavedConnection();
+        if (webView == null || autoOpening || openingStableRoot) startSavedConnection();
         else if (loadingUrl != null) loadPage(loadingUrl);
+    }
+
+    private void cancelLanRetry() {
+        root.removeCallbacks(reconnect);
+        lanRetry.reset();
+    }
+
+    private void lanFailed() {
+        root.removeCallbacks(reconnect);
+        int delay = lanRetry.fail();
+        if (delay > 0 && started && setup == null) {
+            loadingTerminal.showError(getString(R.string.lan_retry, delay));
+            root.postDelayed(reconnect, delay * 1000L);
+        } else {
+            loadingTerminal.showError(getText(R.string.lan_failed));
+        }
+    }
+
+    private void retryFailedLan() {
+        if (!started || setup != null || isFinishing() || isDestroyed() || !lanRetry.takePending()) return;
+        failedOrigins.clear();
+        selectRoute();
+    }
+
+    private void wifiAvailable(Network network) {
+        if (network.equals(lastWifi)) return;
+        boolean changed = lastWifi != null;
+        lastWifi = network;
+        if (setup != null || !addresses.singleStableRoot()) return;
+        if (lanRetry.waiting()) {
+            lanRetry.reset();
+            lanFailed();
+        } else if (changed && WebAddress.LAN_ORIGIN.equals(WebAddress.origin(activePage()))) {
+            // Don't reload an already visible document: it may contain an unsent draft.
+            Toast.makeText(this, R.string.lan_wifi_changed, Toast.LENGTH_LONG).show();
+        }
     }
 
     private void leaveSetup() {
@@ -413,6 +469,7 @@ public final class MainActivity extends Activity {
         cancelSelection();
         destroyWebView();
         openedOrigin = WebAddress.origin(url);
+        openingStableRoot = addresses.singleStableRoot() && WebAddress.LAN_ORIGIN.equals(WebAddress.rootOrigin(url));
         allowPairing = pairingAllowed;
         autoOpening = fromRace;
         startupNavigationPaused = false;
@@ -446,7 +503,7 @@ public final class MainActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
-                if (view != webView || !loadingTerminal.isLoading()) return;
+                if (view != webView || startupNavigationPaused || !loadingTerminal.isLoading()) return;
                 if (!url.equals(loadingUrl) && !url.equals(view.getUrl())) return;
                 syncConnections(view, url);
                 loadingTerminal.setTarget(url);
@@ -468,7 +525,8 @@ public final class MainActivity extends Activity {
                         || (!autoOpening && !loadingTerminal.isLoading())) return;
                 loadingUrl = request.getUrl().toString();
                 loadingTerminal.setTarget(loadingUrl);
-                pageLoadFailed(view, error.getDescription());
+                boolean retryable = LanRetry.isTransient(request.getMethod(), loadingUrl, error.getErrorCode());
+                pageLoadFailed(view, error.getDescription(), retryable);
             }
 
             @Override
@@ -570,10 +628,10 @@ public final class MainActivity extends Activity {
             }
         });
         root.addView(webView, 0, new FrameLayout.LayoutParams(-1, -1));
-        if (fromRace) {
+        if (fromRace || openingStableRoot) {
             pageDeadline = () -> {
-                if (currentView == webView && autoOpening && loadingTerminal.isLoading() && !isFinishing()) {
-                    pageLoadFailed(currentView, getText(R.string.terminal_page_timeout));
+                if (currentView == webView && loadingTerminal.isLoading() && !isFinishing()) {
+                    pageLoadFailed(currentView, getText(R.string.terminal_page_timeout), openingStableRoot);
                 }
             };
             root.postDelayed(pageDeadline, INITIAL_PAGE_TIMEOUT_MS);
@@ -589,10 +647,20 @@ public final class MainActivity extends Activity {
     }
 
     private void pageLoadFailed(WebView view, CharSequence description) {
+        pageLoadFailed(view, description, false);
+    }
+
+    private void pageLoadFailed(WebView view, CharSequence description, boolean retryable) {
         if (startupNavigationPaused) return;
         committed = false;
         microphone.discard();
         cancelPageDeadline();
+        if (openingStableRoot) {
+            startupNavigationPaused = true;
+            if (retryable) lanFailed();
+            else loadingTerminal.showError(description);
+            return;
+        }
         loadingTerminal.showError(description);
         if (!autoOpening || openedOrigin == null) return;
         startupNavigationPaused = true;
@@ -625,6 +693,8 @@ public final class MainActivity extends Activity {
 
     private void hideLoading() {
         cancelPageDeadline();
+        cancelLanRetry();
+        openingStableRoot = false;
         autoOpening = false;
         loadingTerminal.hide();
         webView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
@@ -655,11 +725,37 @@ public final class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         started = true;
+        if (setup == null && lanRetry.waiting()) {
+            lanRetry.reset();
+            lanFailed();
+        }
+        ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+        if (manager == null) return;
+        networkCallback = new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return;
+                runOnUiThread(() -> {
+                    if (this == networkCallback && started && !isFinishing()) wifiAvailable(network);
+                });
+            }
+        };
+        try {
+            manager.registerDefaultNetworkCallback(networkCallback);
+        } catch (RuntimeException unavailable) {
+            // A device policy or the system callback limit must not block manual connection.
+            networkCallback = null;
+        }
     }
 
     @Override
     protected void onStop() {
         started = false;
+        root.removeCallbacks(reconnect);
+        if (networkCallback != null) {
+            getSystemService(ConnectivityManager.class).unregisterNetworkCallback(networkCallback);
+            networkCallback = null;
+        }
         microphone.discard();
         super.onStop();
     }

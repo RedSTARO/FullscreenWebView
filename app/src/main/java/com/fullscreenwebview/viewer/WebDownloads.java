@@ -44,7 +44,7 @@ final class WebDownloads {
             String page = view.getUrl();
             String cookies = page != null && downloadOrigin.equals(origin(Uri.parse(page)))
                     ? CookieManager.getInstance().getCookie(uri.toString()) : null;
-            if (TextUtils.isEmpty(cookies) && !WebAddress.LAN_ORIGIN.equals(downloadOrigin)) {
+            if (TextUtils.isEmpty(cookies) && !WebAddress.isLanOrigin(downloadOrigin)) {
                 enqueue(context, uri, userAgent, disposition, mimeType);
             } else {
                 // DownloadManager can replay caller-supplied Cookie headers at a redirected URL.

@@ -14,7 +14,21 @@ final class SavedAddresses {
     }
 
     static SavedAddresses restore(String text, PairReader pairs) {
+        return restore(text, pairs, false);
+    }
+
+    static SavedAddresses restore(String text, PairReader pairs, boolean firstUpgrade) {
         SavedAddresses result = new SavedAddresses();
+        if (firstUpgrade) {
+            // Check the entire original setting before stripping HTTP tokens or merging entries.
+            // Only a single bare known IP may switch origins. Never copy an IP's pairing to DNS.
+            String root = WebAddress.rootOrigin(WebAddress.storedUrl(text), true);
+            String secure = WebAddress.migrate(root);
+            if (WebAddress.isLanOrigin(secure) && !WebAddress.LAN_ORIGIN.equals(secure)) {
+                result.entries.put(WebAddress.LAN_ORIGIN, null);
+                return result;
+            }
+        }
         for (String line : text.split("\n")) {
             String stored = WebAddress.storedUrl(line);
             String url = WebAddress.migrate(stored);
@@ -30,6 +44,10 @@ final class SavedAddresses {
         }
         if (result.entries.isEmpty()) result.entries.put(WebAddress.LAN_ORIGIN, null);
         return result;
+    }
+
+    boolean singleStableRoot() {
+        return entries.size() == 1 && WebAddress.LAN_ORIGIN.equals(WebAddress.rootOrigin(entries.keySet().iterator().next()));
     }
 
     static SavedAddresses parse(String text, SavedAddresses previous) {
@@ -87,7 +105,7 @@ final class SavedAddresses {
         for (Map.Entry<String, DshConnections> entry : entries.entrySet()) {
             DshConnections paired = entry.getValue();
             String seedOrigin = WebAddress.origin(entry.getKey());
-            if (paired == null || seedOrigin == null || WebAddress.LAN_ORIGIN.equals(seedOrigin)) continue;
+            if (paired == null || seedOrigin == null || WebAddress.isLanOrigin(seedOrigin)) continue;
             for (String origin : paired.origins) {
                 // Alias routes receive neither the seed's path nor its query or fragment.
                 if (!failed.contains(origin) && explicit.add(origin)) {

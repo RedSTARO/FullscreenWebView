@@ -6,7 +6,9 @@
         </trust-anchors>
     </base-config>
     <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">remotedsh-9e3d5b406ffd.local</domain>
         <domain includeSubdomains="false">192.168.2.5</domain>
+        ${extraDomain}
         <trust-anchors>
             <certificates src="@raw/remotedsh_lan_ca" />
         </trust-anchors>
