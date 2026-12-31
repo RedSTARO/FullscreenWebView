@@ -4,7 +4,7 @@ import android.webkit.WebViewClient;
 
 /** Main-thread startup retry state. Never replay a form, URL parameters or another origin. */
 final class LanRetry {
-    private static final int[] DELAYS_SECONDS = {2, 4, 8};
+    private static final int[] DELAYS_SECONDS = {2, 4, 8, 15, 30};
     private int attempts;
     private boolean waiting;
 
@@ -17,7 +17,9 @@ final class LanRetry {
 
     int fail() {
         waiting = true;
-        return attempts < DELAYS_SECONDS.length ? DELAYS_SECONDS[attempts++] : 0;
+        int delay = DELAYS_SECONDS[attempts];
+        if (attempts < DELAYS_SECONDS.length - 1) attempts++;
+        return delay;
     }
 
     boolean waiting() { return waiting; }

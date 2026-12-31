@@ -13,13 +13,13 @@ public class LanRetryTest {
     public void boundedDelayResetsAtExplicitRetryOrNewNetwork() {
         LanRetry retry = new LanRetry();
         assertFalse(retry.waiting());
-        for (int delay : new int[]{2, 4, 8}) {
+        for (int delay : new int[]{2, 4, 8, 15, 30, 30, 30}) {
             assertEquals(delay, retry.fail());
             assertTrue(retry.waiting());
             assertTrue(retry.takePending());
             assertFalse(retry.takePending());
         }
-        assertEquals(0, retry.fail());
+        assertEquals(30, retry.fail());
         assertTrue(retry.waiting());
         retry.reset();
         assertFalse(retry.takePending());

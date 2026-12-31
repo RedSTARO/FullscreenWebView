@@ -2,6 +2,7 @@ package com.fullscreenwebview.viewer;
 
 import java.io.IOException;
 import java.net.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.cert.CertificateException;
@@ -22,10 +23,12 @@ import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509TrustManager;
 
 import okhttp3.Call;
+import okhttp3.ConnectionPool;
 import okhttp3.ConnectionSpec;
 import okhttp3.Cookie;
 import okhttp3.CookieJar;
 import okhttp3.EventListener;
+import okhttp3.FormBody;
 import okhttp3.HttpUrl;
 import okhttp3.Interceptor;
 import okhttp3.OkHttpClient;
@@ -66,7 +69,11 @@ final class DeviceTransport implements AutoCloseable {
     private final Session session;
     private final boolean retainSession;
     private final long generation;
-    private final OkHttpClient client;
+    // Both fields are protected by session. Never pool sockets across Android networks.
+    private OkHttpClient client;
+    private LanNetwork network;
+    private long acceptedLogins;
+    private volatile Runnable sessionExpired = () -> {};
     // Dispatcher alone no longer tracks a synchronous call once execute() returns a stream.
     private final Set<Call> calls = Collections.newSetFromMap(new WeakHashMap<>());
     private final Set<WebSocket> sockets = Collections.newSetFromMap(new WeakHashMap<>());
@@ -76,6 +83,10 @@ final class DeviceTransport implements AutoCloseable {
     }
 
     DeviceTransport(String origin, X509Certificate ca, Session retained) throws GeneralSecurityException {
+        this(origin, ca, retained, LanNetwork.SYSTEM);
+    }
+
+    DeviceTransport(String origin, X509Certificate ca, Session retained, LanNetwork network) throws GeneralSecurityException {
         // TrustedDevice validates the LAN host and port. Reject paths, userinfo and non-HTTPS here too.
         base = HttpUrl.parse(origin);
         if (base == null || !base.isHttps() || !origin.equals("https://" + base.host() + ":" + base.port())) {
@@ -86,29 +97,36 @@ final class DeviceTransport implements AutoCloseable {
         if (!origin.equals(session.origin) || !ca.equals(session.ca)) {
             throw new IllegalArgumentException("Session belongs to a different device");
         }
-        X509TrustManager trust = deviceTrust(ca);
-        SSLContext tls = SSLContext.getInstance("TLS");
-        tls.init(null, new TrustManager[]{trust}, null);
-        client = new OkHttpClient.Builder()
-                .sslSocketFactory(tls.getSocketFactory(), trust) // Keep OkHttp's default SAN verifier.
-                .connectionSpecs(Collections.singletonList(ConnectionSpec.MODERN_TLS))
-                .proxy(Proxy.NO_PROXY)
-                .followRedirects(false).followSslRedirects(false)
-                .retryOnConnectionFailure(false)
+        this.network = LanEndpoint.LOCAL_IP.equals(base.host()) ? LanNetwork.SYSTEM : network;
+        client = this.network.bind(verifiedClient(ca))
                 .cookieJar(new DeviceCookies())
                 .addInterceptor(this::exchange)
                 .eventListener(new EventListener() {
                     @Override public void callEnd(Call call) { finished(call); }
                     @Override public void callFailed(Call call, IOException failure) { finished(call); }
                 })
-                .connectTimeout(10, TimeUnit.SECONDS)
+                .connectTimeout(5, TimeUnit.SECONDS)
                 .writeTimeout(60, TimeUnit.SECONDS)
                 .readTimeout(90, TimeUnit.SECONDS) // SSE sends heartbeats every 15 s; no total deadline.
-                .pingInterval(25, TimeUnit.SECONDS)
+                .pingInterval(12, TimeUnit.SECONDS)
                 .build();
         synchronized (session) {
             generation = ++session.generation;
         }
+    }
+
+    // Selection and actual traffic must enforce the same CA, hostname, TLS and redirect rules.
+    // Only the selected route gets a session jar, never the availability checks.
+    static OkHttpClient.Builder verifiedClient(X509Certificate ca) throws GeneralSecurityException {
+        X509TrustManager trust = deviceTrust(ca);
+        SSLContext tls = SSLContext.getInstance("TLS");
+        tls.init(null, new TrustManager[]{trust}, null);
+        return new OkHttpClient.Builder()
+                .sslSocketFactory(tls.getSocketFactory(), trust)
+                .connectionSpecs(Collections.singletonList(ConnectionSpec.MODERN_TLS))
+                .proxy(Proxy.NO_PROXY)
+                .followRedirects(false).followSslRedirects(false)
+                .retryOnConnectionFailure(false);
     }
 
     private static X509TrustManager deviceTrust(X509Certificate ca) throws GeneralSecurityException {
@@ -184,7 +202,7 @@ final class DeviceTransport implements AutoCloseable {
         }
         synchronized (session) {
             ensureOpen();
-            Call call = client.newCall(request.build());
+            Call call = client.newCall(request.tag(LanNetwork.class, network).build());
             calls.add(call);
             return call;
         }
@@ -192,14 +210,41 @@ final class DeviceTransport implements AutoCloseable {
 
     WebSocket socket(WebSocketListener listener) {
         // OkHttp uses WSS for an HTTPS upgrade request, with the very same TLS and cookie policy.
-        Request request = new Request.Builder().url(base.newBuilder().encodedPath("/api/remote.mux").build())
-                .header("Origin", session.origin).build();
+        Request.Builder request = new Request.Builder().url(base.newBuilder().encodedPath("/api/remote.mux").build())
+                .header(SocketText.HEADER, "1")
+                .header("Origin", session.origin);
         synchronized (session) {
             ensureOpen();
-            WebSocket socket = client.newWebSocket(request, listener);
+            // Bound just the upgrade. After 101 OkHttp uses ping/pong for liveness.
+            WebSocket socket = client.newBuilder().readTimeout(8, TimeUnit.SECONDS).build()
+                    .newWebSocket(request.tag(LanNetwork.class, network).build(), listener);
             sockets.add(socket);
             return socket;
         }
+    }
+
+    void changeNetwork(LanNetwork next) {
+        // A Wi-Fi handoff must neither bind loopback to Wi-Fi nor cancel a
+        // working local HTTPS stream, upload, login or WSS subscription.
+        if (LanEndpoint.LOCAL_IP.equals(base.host())) return;
+        List<Call> pending;
+        List<WebSocket> open;
+        ConnectionPool oldPool;
+        synchronized (session) {
+            if (generation != session.generation || next == network) return;
+            oldPool = client.connectionPool();
+            client = next.bind(client.newBuilder()).connectionPool(new ConnectionPool()).build();
+            network = next;
+            pending = new ArrayList<>(calls);
+            open = new ArrayList<>(sockets);
+            calls.clear();
+            sockets.clear();
+        }
+        // Only cancel the old generation's transports. DSH owns subscription recovery;
+        // never replay a login, RPC or upload, or reload the editor on a handoff.
+        for (Call call : pending) call.cancel();
+        for (WebSocket socket : open) socket.cancel();
+        oldPool.evictAll();
     }
 
     private void ensureOpen() {
@@ -218,6 +263,30 @@ final class DeviceTransport implements AutoCloseable {
         }
     }
 
+    void onSessionExpired(Runnable callback) { sessionExpired = callback; }
+
+    void checkSession() {
+        if (!signedIn()) sessionExpired.run();
+    }
+
+    /** Only the native login prompt and a remembered login use this operation. A stale
+     * cookie, a redirect, or an HTTP 200 without a new gateway session is not success. */
+    boolean login(byte[] password) throws IOException {
+        FormBody body = new FormBody.Builder().add("password", new String(password, StandardCharsets.UTF_8)).build();
+        if (body.contentLength() > 4096) throw new IOException("Login too large");
+        long before;
+        synchronized (session) { before = acceptedLogins; }
+        Call login = call("POST", LOGIN, Collections.emptyMap(), body);
+        login.timeout().timeout(12, TimeUnit.SECONDS);
+        try (Response response = login.execute()) {
+            if (response.code() == 401) return false;
+            synchronized (session) {
+                if (response.code() == 303 && acceptedLogins != before && signedIn()) return true;
+            }
+            throw new IOException("Gateway did not confirm login");
+        }
+    }
+
     private final class DeviceCookies implements CookieJar {
         @Override public List<Cookie> loadForRequest(HttpUrl url) {
             synchronized (session) {
@@ -232,17 +301,55 @@ final class DeviceTransport implements AutoCloseable {
         }
     }
 
+    /** DSH's /api/file first returns a query-only 302 naming the current version.
+     * Never dereference the Location as a URL. Rebuild only this same file request. */
+    private static Request versionedFile(Response response) {
+        Request request = response.request();
+        HttpUrl url = request.url();
+        if (response.code() != 302 || !"/api/file".equals(url.encodedPath())
+                || !("GET".equals(request.method()) || "HEAD".equals(request.method()))
+                || url.queryParameterValues("path").size() != 1) return null;
+        String path = url.queryParameter("path");
+        String location = response.header("Location");
+        if (path == null || path.isEmpty() || location == null || !location.startsWith("?")
+                || response.headers("Location").size() != 1 || INVALID_PATH.matcher(location).find()) return null;
+        HttpUrl next = url.newBuilder().encodedQuery(location.substring(1)).build();
+        String version = next.queryParameter("v");
+        if (next.querySize() != 2 || !path.equals(next.queryParameter("path"))
+                || version == null || version.isEmpty() || version.equals(url.queryParameter("v"))) return null;
+        return request.newBuilder().url(url.newBuilder().query(null)
+                .addQueryParameter("path", path).addQueryParameter("v", version).build()).build();
+    }
+
     private Response exchange(Interceptor.Chain chain) throws IOException {
+        LanNetwork pathAtStart = chain.request().tag(LanNetwork.class);
         synchronized (session) {
-            if (generation != session.generation) throw new IOException("Device transport closed");
+            if (generation != session.generation || pathAtStart != network) throw new IOException("Device transport closed");
             calls.add(chain.call()); // Also track a Call.clone() until its response stream completes.
         }
         Response response = chain.proceed(chain.request());
-        boolean stale;
-        synchronized (session) {
-            stale = generation != session.generation || chain.call().isCanceled();
-            if (!stale && response.code() == 303) updateLogin(response);
+        Request versioned = versionedFile(response);
+        if (versioned != null) {
+            response.close();
+            synchronized (session) {
+                if (generation != session.generation || pathAtStart != network || chain.call().isCanceled()) {
+                    throw new IOException("Device closed");
+                }
+            }
+            response = chain.proceed(versioned); // One hop only. General redirect following stays off.
         }
+        boolean stale, expired = false;
+        synchronized (session) {
+            stale = generation != session.generation || pathAtStart != network || chain.call().isCanceled();
+            if (!stale && response.code() == 303) updateLogin(response);
+            String path = response.request().url().encodedPath();
+            if (!stale && response.code() == 401 && ("/api/remote.mux".equals(path)
+                    || "/plugins/events".equals(path) || "/remote-web-control/control".equals(path))) {
+                if (matchesSentCookie(response)) session.cookie = null;
+                expired = !signedIn();
+            }
+        }
+        if (expired) sessionExpired.run(); // The failed operation itself must never be replayed.
         if (stale) {
             response.close();
             throw new IOException("Device request canceled");
@@ -264,14 +371,21 @@ final class DeviceTransport implements AutoCloseable {
                         && "/".equals(cookie.path()) && ROOT_PATH.matcher(raw).find() && !DOMAIN.matcher(raw).find()
                         && cookie.expiresAt() > System.currentTimeMillis()) {
                     session.cookie = cookie;
+                    acceptedLogins++;
+                    break;
                 }
             }
         } else if (LOGIN.equals(location) && ("/".equals(path) || "/index.html".equals(path) || "/__logout".equals(path))
-                && session.cookie != null && response.networkResponse() != null) {
-            // A delayed redirect from before a new login must not erase the new session.
-            String sent = response.networkResponse().request().header("Cookie");
-            if ((COOKIE + "=" + session.cookie.value()).equals(sent)) session.cookie = null;
+                && matchesSentCookie(response)) {
+            session.cookie = null;
         }
+    }
+
+    private boolean matchesSentCookie(Response response) {
+        // A delayed response from before a new login must not erase the new session.
+        if (session.cookie == null || response.networkResponse() == null) return false;
+        String sent = response.networkResponse().request().header("Cookie");
+        return (COOKIE + "=" + session.cookie.value()).equals(sent);
     }
 
     @Override public void close() {

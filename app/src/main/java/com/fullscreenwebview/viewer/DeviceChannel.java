@@ -4,6 +4,7 @@ import android.annotation.SuppressLint;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
 import android.webkit.WebView;
 
 import androidx.webkit.JavaScriptReplyProxy;
@@ -37,7 +38,9 @@ import okio.ByteString;
  * No unrestricted JavascriptInterface, URL-based socket factory or access to cookies. */
 final class DeviceChannel implements AutoCloseable {
     private static final String BRIDGE = "__remoteDevice";
-    private static final int MAX_MESSAGE = 8 * 1024 * 1024;
+    private static final String TAG = "RemoteDSH-Mux";
+    // Validate individual IPC envelopes, never the full inbound/outbound message.
+    private static final int MAX_BRIDGE_PACKET = 8 * 1024 * 1024;
     private final WebView view;
     private final String origin;
     private final DeviceTransport transport;
@@ -82,7 +85,7 @@ final class DeviceChannel implements AutoCloseable {
         if (closed || sender != view || !mainFrame || !origin.equals(WebAddress.rootOrigin(source.toString()))
                 || message.getType() != WebMessageCompat.TYPE_STRING) return;
         String data = message.getData();
-        if (data == null || data.length() > MAX_MESSAGE) return;
+        if (data == null || data.length() > MAX_BRIDGE_PACKET) return;
         try {
             worker.execute(() -> handle(proxy, data));
         } catch (RejectedExecutionException busy) {
@@ -102,6 +105,7 @@ final class DeviceChannel implements AutoCloseable {
             switch (op) {
                 case "open":
                 case "send":
+                case "send-part":
                 case "close":
                     socket(proxy, id, op, message);
                     return;
@@ -165,7 +169,11 @@ final class DeviceChannel implements AutoCloseable {
         Socket current = sockets.get(id);
         try {
             if ("open".equals(op)) {
-                if (current != null || sockets.size() >= 8 || !transport.signedIn()) {
+                if (!transport.signedIn()) {
+                    transport.checkSession();
+                    throw new IOException("Sign-in required");
+                }
+                if (current != null || sockets.size() >= 8) {
                     throw new IOException("Socket unavailable");
                 }
                 current = new Socket(proxy, id);
@@ -174,6 +182,10 @@ final class DeviceChannel implements AutoCloseable {
             } else if (current != null && current.proxy == proxy) {
                 if ("send".equals(op)) {
                     if (!current.connection.send(message.getString("data"))) throw new IOException("Socket closed");
+                } else if ("send-part".equals(op)) {
+                    String wire = current.text.uplink(message.getString("data"), message.getBoolean("last"), current.negotiated);
+                    if (wire != null && !current.connection.send(wire)) throw new IOException("Socket closed");
+                    current.acknowledge();
                 } else {
                     int code = message.optInt("code", 1000);
                     if (code != 1000 && (code < 3000 || code > 4999)) throw new IOException("Bad close code");
@@ -193,19 +205,41 @@ final class DeviceChannel implements AutoCloseable {
     private final class Socket extends WebSocketListener {
         final JavaScriptReplyProxy proxy;
         final String id;
+        final SocketText text = new SocketText();
+        volatile boolean negotiated;
         WebSocket connection;
 
         Socket(JavaScriptReplyProxy proxy, String id) { this.proxy = proxy; this.id = id; }
 
-        @Override public void onOpen(WebSocket ws, Response response) { reply(proxy, id, "open", null); }
+        @Override public void onOpen(WebSocket ws, Response response) {
+            negotiated = "1".equals(response.header(SocketText.HEADER));
+            reply(proxy, id, "open", null);
+        }
+
+        void acknowledge() {
+            synchronized (DeviceChannel.this) {
+                if (closed || sockets.get(id) != this) return;
+                if (connection.queueSize() > 1024 * 1024) {
+                    ui.postDelayed(this::acknowledge, 15);
+                    return;
+                }
+                reply(proxy, id, "sent", null);
+            }
+        }
         @Override public void onMessage(WebSocket ws, String text) {
-            if (text.length() > MAX_MESSAGE) ws.close(1009, "Frame too large");
-            else reply(proxy, id, "message", text);
+            // OkHttp has already reassembled the WSS message. Keep each UI
+            // bridge post small and deliver just one complete event to DSH.
+            SocketText.deliver(text, (event, part) -> reply(proxy, id, event, part));
         }
         @Override public void onMessage(WebSocket ws, ByteString bytes) { ws.close(1003, "Text only"); }
         @Override public void onClosing(WebSocket ws, int code, String reason) { ws.close(1000, ""); }
         @Override public void onClosed(WebSocket ws, int code, String reason) { finish(code); }
-        @Override public void onFailure(WebSocket ws, Throwable failure, Response response) { finish(1006); }
+        @Override public void onFailure(WebSocket ws, Throwable failure, Response response) {
+            // Do not log exception messages, URLs, cookie headers or payloads.
+            if (!closed) Log.w(TAG, "Closed: " + failure.getClass().getSimpleName()
+                    + " http=" + (response == null ? 0 : response.code()));
+            finish(1006);
+        }
 
         private void finish(int code) {
             synchronized (DeviceChannel.this) {

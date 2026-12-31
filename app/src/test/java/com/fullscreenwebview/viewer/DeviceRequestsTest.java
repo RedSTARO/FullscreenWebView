@@ -19,6 +19,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
 
 import okio.Buffer;
@@ -102,6 +103,51 @@ public class DeviceRequestsTest {
         requests.close();
         assertThrows(IOException.class, () -> requests.take(ID));
         assertThrows(IOException.class, () -> requests.begin(ID, login));
+    }
+
+    @Test public void previewBridgeKeepsTheCompleteMultipartHeaderOnlyForRpc() {
+        String type = "multipart/form-data; boundary=----formdata-undici-015749003113";
+        okhttp3.Response response = new okhttp3.Response.Builder()
+                .request(new okhttp3.Request.Builder().url("https://example.invalid/api/workspaceFiles/readBytes").build())
+                .protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK")
+                .header("content-type", type).header("Set-Cookie", "ignored")
+                .header("X-RemoteDSH-Multipart", "ignored").build();
+        Map<String, String> bridged = DevicePage.responseHeaders(response, true, false);
+        assertEquals(type, bridged.get("X-RemoteDSH-Multipart"));
+        assertFalse(bridged.containsKey("Content-Type"));
+        assertFalse(bridged.containsKey("Set-Cookie"));
+        Map<String, String> normal = DevicePage.responseHeaders(response, false, false);
+        assertEquals(type, normal.get("Content-Type"));
+        assertFalse(normal.containsKey("X-RemoteDSH-Multipart"));
+        okhttp3.Response json = response.newBuilder().header("Content-Type", "application/json").build();
+        assertFalse(DevicePage.responseHeaders(json, true, false).containsKey("X-RemoteDSH-Multipart"));
+    }
+
+    @Test public void externalChatImagesAreBrowserOnlyAndNeverPagesOrCredentialedRequests() {
+        String url = "https://cdn.example.com/cover?id=1";
+        Map<String, String> image = Map.of("Accept", "image/avif,image/webp,image/*,*/*;q=0.8");
+        assertTrue(DevicePage.externalImage(url, "GET", false, image));
+        assertTrue(DevicePage.externalImage(url, "GET", false, Map.of("sec-fetch-dest", "image")));
+        assertFalse(DevicePage.externalImage(url, "POST", false, image));
+        assertFalse(DevicePage.externalImage(url, "GET", true, image));
+        for (String blocked : List.of("http://cdn.example.com/icon", "https://192.168.1.3/photo",
+                "https://host.remotedsh.invalid/photo", "https://host.local/photo", "https://user@cdn.example.com/icon")) {
+            assertFalse(DevicePage.externalImage(blocked, "GET", false, image));
+        }
+        for (String name : List.of("Cookie", "authorization", "SEC-FETCH-DEST")) {
+            assertFalse(DevicePage.externalImage(url, "GET", false, Map.of("Accept", "image/png", name, "script")));
+        }
+    }
+
+    @Test public void previewUrlsAreLimitedToLocalChildFrames() {
+        String origin = "https://device.remotedsh.invalid";
+        String url = "blob:" + origin + "/a0b1c2d3-4e5f-4321-8123-aabbccddeeff";
+        assertTrue(DevicePage.localPreview(origin, url, false));
+        assertTrue(DevicePage.localPreview(origin, "about:srcdoc", false));
+        assertFalse(DevicePage.localPreview(origin, url, true));
+        assertFalse(DevicePage.localPreview(origin, "about:srcdoc", true));
+        assertFalse(DevicePage.localPreview(origin, url.replace("device.", "different."), false));
+        assertFalse(DevicePage.localPreview(origin, "https://example.test/", false));
     }
 
     @Test public void virtualOriginsAreUniqueAndNeverAuthorizeExternalPages() throws Exception {

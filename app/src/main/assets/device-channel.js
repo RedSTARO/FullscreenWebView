@@ -11,6 +11,7 @@
     const muxOrigin = `wss://${window.location.host}`;
     const muxUrl = `${muxOrigin}/api/remote.mux`;
     const CHUNK_BYTES = 64 * 1024;
+    const SOCKET_PART = 64 * 1024; // UTF-16 code units per bridge transfer, not per WebSocket message.
     const MAX_BYTES = 256 * 1024 * 1024;
     const LOGIN = '/__login';
     const CONTROL = '/remote-web-control/control';
@@ -22,9 +23,7 @@
     }
 
     function post(frame) {
-        const text = JSON.stringify(frame);
-        if (text.length > 8 * 1024 * 1024) throw new RangeError('Device frame too large');
-        bridge.postMessage(text);
+        bridge.postMessage(JSON.stringify(frame));
     }
 
     bridge.onmessage = ({ data }) => {
@@ -45,6 +44,18 @@
             binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
         }
         return btoa(binary);
+    }
+
+    // The native WebView carrier can flatten the MIME type and discard its
+    // boundary. DSH needs exactly one Content-Type for its formData() decoder.
+    // Reuse the body stream unchanged: file bytes are never decoded as text.
+    function restoreMultipart(response) {
+        const type = response.headers.get('x-remotedsh-multipart');
+        if (!type || !response.body || !/^multipart\/form-data\s*;/i.test(type)) return response;
+        const headers = new Headers(response.headers);
+        headers.delete('x-remotedsh-multipart');
+        headers.set('content-type', type);
+        return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
     }
 
     async function deviceFetch(input, init) {
@@ -136,12 +147,13 @@
             clearTimeout(timer);
             // Use an absolute URL: a page's <base> must never redirect the response id.
             // WebView returns the actual status, headers and streaming response body.
-            return await new Promise((resolve, reject) => {
+            const response = await new Promise((resolve, reject) => {
                 pending = { reject };
                 nativeFetch(`${origin}/__device_response/${id}`, {
                     method: 'GET', cache: 'no-store', redirect: 'error', signal,
                 }).then(resolve, reject);
             });
+            return restoreMultipart(response);
         } catch (error) {
             stop(error);
             throw error;
@@ -162,11 +174,18 @@
         const { CONNECTING, OPEN, CLOSING, CLOSED } = WebSocket;
         let state = CONNECTING;
         let timer;
+        // Native callbacks for one socket are ordered. Never share partial
+        // messages across sockets or deliver a partial frame to the DSH mux.
+        const parts = [];
+        const outgoing = [];
+        let offset = 0, waitingPart = false;
         Object.defineProperties(socket, { url: { value: url }, readyState: { get: () => state } });
 
         function finish({ code = 1006, reason = '', clean = false } = {}) {
             if (state === CLOSED) return;
             state = CLOSED;
+            parts.length = 0;
+            outgoing.length = 0;
             clearTimeout(timer);
             active.delete(id);
             socket.dispatchEvent(new CloseEvent('close', { code, reason, wasClean: clean }));
@@ -174,6 +193,8 @@
         function closing() {
             if (state >= CLOSING) return;
             state = CLOSING;
+            parts.length = 0;
+            outgoing.length = 0;
             // Normally native sends close, including after an error.
             timer = setTimeout(finish, 10000);
         }
@@ -181,8 +202,25 @@
             if (frame.event === 'open' && state === CONNECTING) {
                 state = OPEN;
                 socket.dispatchEvent(new Event('open'));
-            } else if (frame.event === 'message' && state === OPEN && typeof frame.data === 'string') {
-                socket.dispatchEvent(new MessageEvent('message', { data: frame.data, origin: muxOrigin }));
+            } else if (frame.event === 'sent' && waitingPart && state === OPEN) {
+                waitingPart = false;
+                flush();
+            } else if ((frame.event === 'message-part' || frame.event === 'message') && state === OPEN) {
+                if (typeof frame.data !== 'string' || (frame.event === 'message-part' && !frame.data.length)) {
+                    socket.close(4002, 'Invalid downlink');
+                    return;
+                }
+                if (frame.event === 'message-part') {
+                    parts.push(frame.data);
+                    return;
+                }
+                let data = frame.data;
+                if (parts.length) {
+                    parts.push(data);
+                    data = parts.join('');
+                    parts.length = 0;
+                }
+                socket.dispatchEvent(new MessageEvent('message', { data, origin: muxOrigin }));
             } else if (frame.event === 'error') {
                 closing();
                 socket.dispatchEvent(new Event('error'));
@@ -190,16 +228,37 @@
                 finish(frame);
             }
         }
-        socket.send = data => {
-            if (state === CONNECTING) throw new DOMException('Not connected', 'InvalidStateError');
-            if (state !== OPEN) return;
-            if (typeof data !== 'string') throw new TypeError('Device socket requires text');
-            try { post({ op: 'send', id, data }); }
-            catch (_) {
+        // Keep later sends behind a fragmented message. Acknowledgements pace
+        // the native worker and OkHttp queues without capping the total size.
+        function flush() {
+            try {
+                while (state === OPEN && outgoing.length && !waitingPart) {
+                    const text = outgoing[0];
+                    if (text.length <= SOCKET_PART) {
+                        post({ op: 'send', id, data: outgoing.shift() });
+                        continue;
+                    }
+                    let end = Math.min(offset + SOCKET_PART, text.length);
+                    if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+                    const last = end === text.length;
+                    const data = text.slice(offset, end);
+                    if (last) outgoing.shift();
+                    offset = last ? 0 : end;
+                    waitingPart = true;
+                    post({ op: 'send-part', id, data, last });
+                }
+            } catch (_) {
                 receive({ event: 'error' });
                 try { post({ op: 'close', id, code: 4002, reason: '' }); } catch (_) { /* Gone. */ }
                 finish();
             }
+        }
+        socket.send = data => {
+            if (state === CONNECTING) throw new DOMException('Not connected', 'InvalidStateError');
+            if (state !== OPEN) return;
+            if (typeof data !== 'string') throw new TypeError('Device socket requires text');
+            outgoing.push(data);
+            flush();
         };
         socket.close = (code = 1000, reason = '') => {
             if (state >= CLOSING) return;

@@ -38,7 +38,7 @@ function page({ url = origin + '/', child = false, ack = true, globals, respond 
         addEventListener(name, listener) { events.set(name, listener); },
         setTimeout(callback) { timers.add(callback); return callback; },
         clearTimeout(callback) { timers.delete(callback); },
-        URL, URLSearchParams, Request, Blob, Uint8Array, TextEncoder, crypto: webcrypto, btoa,
+        URL, URLSearchParams, Request, Response, Headers, Blob, Uint8Array, TextEncoder, crypto: webcrypto, btoa,
         DOMException, Event, EventTarget, MessageEvent,
         CloseEvent: globalThis.CloseEvent ?? class extends Event {
             constructor(name, init) { super(name); Object.assign(this, init); }
@@ -198,6 +198,41 @@ test('multipart requests and responses keep their boundary, filename and exact b
     }
 });
 
+test('workspaceFiles/readBytes restores HTML bytes after WebView rewrites multipart headers', async () => {
+    const html = new TextEncoder().encode('<!doctype html><meta charset="utf-8"><h1>本周报告</h1>');
+    const metadata = { type: 'server-response', rpcId: 'example', result: { ok: true, value: { data: null } },
+        attachments: [{ path: ['data'], codec: 'bytes', part: 'bytes-0' }] };
+    const form = new FormData();
+    form.set('bytes-0', new Blob([html]));
+    form.set('metadata', JSON.stringify(metadata));
+    const upstream = new Response(form);
+    const type = upstream.headers.get('content-type');
+    const bytes = await upstream.arrayBuffer();
+    const duplicate = `multipart/form-data, ${type}`;
+    // The DSH client would normally miss the formData branch and parse the leading -- as JSON.
+    assert.notEqual(duplicate.split(';', 1)[0], 'multipart/form-data');
+    await assert.rejects(new Response(bytes).json(), SyntaxError);
+    for (const mime of [duplicate, 'multipart/form-data', 'application/octet-stream', null]) {
+        const headers = { 'X-RemoteDSH-Multipart': type, 'Cache-Control': 'no-store' };
+        if (mime) headers['Content-Type'] = mime;
+        const original = new Response(bytes, { headers, status: 200 });
+        const p = page({ respond: () => original });
+        const response = await p.window.__DSH_TRANSPORT__.fetch('api/workspaceFiles/readBytes', {
+            method: 'POST', body: '{}', headers: { 'Content-Type': 'application/json' },
+        });
+        assert.equal(response.body, original.body);
+        assert.equal(response.headers.get('content-type'), type);
+        assert.equal(response.headers.get('cache-control'), 'no-store');
+        assert.equal(response.headers.has('x-remotedsh-multipart'), false);
+        const parts = await response.formData();
+        assert.deepEqual(JSON.parse(parts.get('metadata')), metadata);
+        assert.deepEqual(new Uint8Array(await parts.get('bytes-0').arrayBuffer()), html);
+    }
+    const json = Response.json({ result: { ok: false } });
+    const p = page({ respond: () => json });
+    assert.equal(await p.window.fetch('/api/workspaceFiles/readBytes', { method: 'POST', body: '{}' }), json);
+});
+
 test('a stalled ACK holds back the next stream read; a failed read cancels native staging', async () => {
     let pulls = 0;
     const body = new ReadableStream({
@@ -341,6 +376,75 @@ test('the socket factory accepts only the peer mux and sends no URL', () => {
     assert.equal(socket.readyState, 3);
     assert.deepEqual(events, ['open', 'reply', [4000, 'restart', true]]);
     assert.deepEqual(p.ops(), ['open', 'send', 'close']);
+    assert.equal(p.timers.size, 0);
+});
+
+for (const size of [8_628_371, 17 * 1024 * 1024 + 1]) test(`session switch: ${size} characters arrive as exactly one intact mux item`, () => {
+    const p = page();
+    const socket = p.window.__DSH_TRANSPORT__.createWebSocket(mux);
+    const other = p.window.__DSH_TRANSPORT__.createWebSocket(mux);
+    const [{ id }, { id: another }] = p.frames;
+    const received = [], parallel = [];
+    socket.addEventListener('message', e => received.push(e.data));
+    other.addEventListener('message', e => parallel.push(e.data));
+    p.reply(id, 'open');
+    p.reply(another, 'open');
+    const start = '{"type":"item","streamId":"history","value":"';
+    const message = start + 'a'.repeat(65535 - start.length) + '🌍' + '中'.repeat(size - 65537 - 2) + '"}';
+    assert.equal(message.length, size);
+    let offset = 0;
+    while (message.length - offset > 65536) {
+        const end = offset === 0 ? 65535 : offset + 65536;
+        p.reply(id, 'message-part', { data: message.slice(offset, end) });
+        if (offset === 0) p.reply(another, 'message', { data: 'independent' });
+        offset = end;
+    }
+    assert.equal(received.length, 0);
+    assert.deepEqual(parallel, ['independent']);
+    p.reply(id, 'message', { data: message.slice(offset) });
+    p.reply(id, 'message', { data: 'next' });
+    assert.equal(received.length, 2);
+    assert.ok(received[0] === message);
+    assert.equal(received[1], 'next');
+    assert.equal(socket.readyState, 1);
+    assert.deepEqual(p.ops(), ['open', 'open']);
+    p.reply(id, 'message-part', { data: 'discard-on-close' });
+    p.reply(id, 'close', { code: 1000 });
+    p.reply(id, 'message', { data: 'late' });
+    assert.equal(received.length, 2);
+});
+
+test('large WebSocket sends wait for each part and do not let a later message overtake them', () => {
+    const p = page();
+    const socket = p.window.__DSH_TRANSPORT__.createWebSocket(mux);
+    const { id } = p.frames[0];
+    p.reply(id, 'open');
+    const text = 'a'.repeat(65535) + '🌍' + '中'.repeat(17 * 1024 * 1024);
+    socket.send(text);
+    socket.send('next');
+    assert.deepEqual(p.ops(), ['open', 'send-part']);
+    const chunks = [];
+    for (let i = 1; i <= 300; i++) {
+        assert.equal(p.frames.length, i + 1);
+        const frame = p.frames[i];
+        assert.equal(frame.id, id);
+        assert.equal(frame.op, 'send-part');
+        assert.ok(frame.data.length <= 65536 && frame.data.length > 0);
+        assert.doesNotMatch(frame.data, /[\uD800-\uDBFF]$/u);
+        chunks.push(frame.data);
+        p.reply(id, 'sent');
+        if (frame.last) break;
+    }
+    assert.ok(chunks.length > 257);
+    assert.ok(chunks.join('') === text);
+    assert.deepEqual(p.frames.at(-1), { op: 'send', id, data: 'next' });
+    assert.equal(socket.readyState, 1);
+    socket.send('x'.repeat(65537));
+    socket.send('never replay');
+    socket.close();
+    p.reply(id, 'sent');
+    p.reply(id, 'close', { code: 1000 });
+    assert.equal(p.frames.at(-1).op, 'close');
     assert.equal(p.timers.size, 0);
 });
 

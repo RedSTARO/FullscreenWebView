@@ -132,20 +132,64 @@ public class TrustedDeviceTest {
     }
 
     @Test
-    public void onlyExactPrivateIpv4OrOwnStableNameCanBeBound() throws Exception {
-        for (String address : List.of(host.origin, IP, "https://10.0.0.1:3081", "https://10.255.255.255:3081",
+    public void onlyCanonicalHostsAndOwnDiscoveryNameCanBeBound() throws Exception {
+        for (String address : List.of(host.origin, IP, LanEndpoint.LOCAL_ORIGIN, "https://host.local:3081", "https://host.test:3081",
+                "https://10.0.0.1:3081", "https://10.255.255.255:3081",
                 "https://172.16.0.1:3081", "https://172.31.255.1:3081")) {
             assertEquals(address, host.edit("家庭主机", address).origin);
         }
         String other = read(certificate(true, "keyCertSign")).origin;
-        for (String invalid : List.of(other, "192.168.1.8:3081", "https://192.168.1.8", "https://192.168.1.8:443",
+        for (String invalid : List.of(other, "192.168.1.8:3081", "https://192.168.1.8", "https://192.168.1.8:65536",
                 "https://192.168.1.8:03081", "http://192.168.1.8:3081", "https://192.168.1.8.:3081",
                 "https://user@192.168.1.8:3081", "https://192.168.1.8:3081@site.test:3081", "https://[::1]:3081",
-                "https://127.0.0.1:3081", "https://172.15.2.1:3081", "https://172.32.1.2:3081", "https://192.169.0.1:3081",
+                "https://127.0.0.2:3081", "https://172.15.2.1:3081", "https://172.32.1.2:3081", "https://192.169.0.1:3081",
                 "https://10.256.1.1:3081", "https://10.01.1.1:3081", "https://10.1.1:3081", "https://10.2.3.4%00:3081",
-                "https://100.64.0.1:3081", "https://8.8.8.8:3081", "https://host.local:3081", "https://host.test:3081",
+                "https://100.64.0.1:3081", "https://8.8.8.8:3081", "https://Host.local:3081", "https://host..test:3081",
                 IP + "?token=abc", IP + "#", IP + "/", IP + "/path", IP + "\n", host.origin + "/")) {
             assertThrows(invalid, IllegalArgumentException.class, () -> host.edit("主机", invalid));
+        }
+    }
+
+    @Test
+    public void normalizesDomainNamesWithoutAcceptingUrlsOrNoncanonicalNumericAddresses() {
+        assertEquals("https://dsh-1.example.com:3081", LanEndpoint.build(true, "DSH-1.Example.COM", ""));
+        assertEquals("http://host.local:80", LanEndpoint.build(false, "Host.Local", "80"));
+        assertEquals("https://xn--fsqu00a.xn--fiqs8s:443", LanEndpoint.build(true, "例子.中国", "443"));
+        for (String input : List.of("http://host.test", "a@host.test", "dsh.example:80", "host.test/path", "host.test?token=1",
+                "host.test#abc", "*.test", "host.test.", ".test", "-a.test", "a-.test", "bad_host.test", "a..test",
+                "a".repeat(64) + ".test", "a\n.b", "127.1", "0x7f.0x1", "192.168.2.256", "8.8.8.8", "x.localhost",
+                "remotedsh-001122334455.local")) {
+            assertFalse(input, LanEndpoint.validHost(input));
+            assertThrows(input, IllegalArgumentException.class, () -> LanEndpoint.build(true, input, ""));
+        }
+    }
+
+    @Test
+    public void notesStayWithTheirAddressAndKeepLegacyRecordsAndSessionsIntact() throws Exception {
+        Map<String, String> data = new HashMap<>();
+        SharedPreferences prefs = memoryPreferences(data);
+        DeviceStore store = new DeviceStore(prefs);
+        String domain = LanEndpoint.build(true, "DSH.Example.com", "");
+        TrustedDevice original = host.edit("Home", IP);
+        assertTrue(store.save(null, original));
+        Map<String, String> before = Map.copyOf(data);
+        TrustedDevice noted = original.withIps("Home", List.of(IP), Map.of(IP, " 家里 "));
+        assertEquals(original.id, noted.id);
+        assertTrue(store.save(original, noted));
+        assertEquals(Map.of(IP, "家里"), new DeviceStore(prefs).load().get(0).notes);
+        assertFalse(store.current(original));
+        assertTrue(store.save(noted, noted.withIps("Home", List.of(IP), Map.of())));
+        assertEquals(before, data);
+        TrustedDevice both = original.withIps("Home", List.of(domain, IP), Map.of(IP, "家里", domain, "办公 / VPN"));
+        assertTrue(store.save(original, both));
+        TrustedDevice restored = new DeviceStore(prefs).load().get(0);
+        assertEquals(both.notes, restored.notes);
+        assertEquals(List.of(LanEndpoint.LOCAL_ORIGIN, domain, IP, host.stableOrigin()), restored.routes(domain));
+        assertEquals(original.pageId(IP), restored.pageId(IP));
+        assertEquals(HostPasswords.slot(original, IP), HostPasswords.slot(restored, domain));
+        assertEquals(Map.of(domain, "办公 / VPN"), restored.withIps("Home", List.of(domain)).notes);
+        for (String bad : List.of("a\nb", "x\u202ey", "x".repeat(TrustedDevice.MAX_NOTE + 1))) {
+            assertThrows(IllegalArgumentException.class, () -> both.withIps("Home", both.ipOrigins, Map.of(domain, bad)));
         }
     }
 
@@ -203,6 +247,125 @@ public class TrustedDeviceTest {
     }
 
     @Test
+    public void multipleIpsSurviveUpgradeAndKeepDistinctRouteIdentities() throws Exception {
+        Map<String, String> data = new HashMap<>();
+        SharedPreferences prefs = memoryPreferences(data);
+        DeviceStore store = new DeviceStore(prefs);
+        TrustedDevice original = host.edit("Home", IP);
+        assertTrue(store.save(null, original));
+        TrustedDevice old = store.load().get(0);
+        assertEquals(List.of(IP), old.ipOrigins);
+        String office = "https://10.1.2.3:3081";
+        List<String> draft = new ArrayList<>(old.ipOrigins);
+        draft.add(LanEndpoint.build(true, "10.1.2.3", ""));
+        assertEquals(List.of(IP, office), draft);
+        TrustedDevice expanded = old.withIps("Home", draft);
+        assertTrue(store.save(old, expanded));
+        TrustedDevice restored = new DeviceStore(prefs).load().get(0);
+        assertEquals(old.id, restored.id);
+        assertEquals(old.ca, restored.ca);
+        assertEquals(List.of(LanEndpoint.LOCAL_ORIGIN, office, IP, old.stableOrigin()), restored.routes(office));
+        assertEquals(old.pageId(IP), restored.pageId(IP));
+        assertNotEquals(restored.pageId(IP), restored.pageId(office));
+        assertThrows(IllegalArgumentException.class, () -> old.withIps("Home", List.of(IP, IP)));
+        TrustedDevice remaining = restored.withIps("Home", List.of(office));
+        assertTrue(store.save(restored, remaining));
+        assertNotEquals(remaining.id, restored.id);
+        assertEquals(List.of(LanEndpoint.LOCAL_ORIGIN, office, old.stableOrigin()), store.load().get(0).routes(IP));
+        assertThrows(IllegalArgumentException.class, () -> remaining.pageId(IP));
+        assertEquals(List.of(LanEndpoint.LOCAL_ORIGIN, old.stableOrigin()), remaining.withIps("Home", List.of()).routes(IP));
+    }
+
+    @Test
+    public void loopbackIsCanonicalHttpsOnlyAndLocalOnlyHostsNeedNoDiscovery() throws Exception {
+        String local = "https://127.0.0.1:3081";
+        assertTrue(LanEndpoint.validIp("127.0.0.1"));
+        for (String ip : List.of("127.0.0.1", "localhost", "LOCALHOST")) {
+            assertEquals(local, LanEndpoint.build(true, ip, ""));
+            assertEquals(local, LanEndpoint.build(true, ip, "3081"));
+            assertThrows(IllegalArgumentException.class, () -> LanEndpoint.build(false, ip, "3081"));
+            assertThrows(IllegalArgumentException.class, () -> LanEndpoint.build(true, ip, "3080"));
+        }
+        for (String bad : List.of("127.0.0.0", "127.0.0.2", "127.1", "127.0.00.1", "localhost.", "localhost.invalid", "::1")) {
+            assertThrows(IllegalArgumentException.class, () -> LanEndpoint.build(true, bad, "3081"));
+        }
+        for (String bad : List.of("http://127.0.0.1:3081", "https://127.0.0.1:3080", "https://127.0.0.1:03081",
+                "https://localhost:3081", "https://[::1]:3081", local + "/", local + "?token=x")) {
+            assertThrows(IllegalArgumentException.class, () -> host.withIps("Home", List.of(bad)));
+        }
+        DeviceStore store = new DeviceStore(memoryPreferences(new HashMap<>()));
+        assertTrue(store.save(null, host.withIps("Home", List.of(local))));
+        TrustedDevice device = store.load().get(0);
+        assertEquals(List.of(local), device.routes(host.stableOrigin()));
+        TrustedDevice mixed = device.withIps("Home", List.of(IP, local));
+        assertEquals(List.of(local, IP, host.stableOrigin()), mixed.routes(IP));
+        assertNotEquals(mixed.pageId(local), mixed.pageId(IP));
+        assertEquals(HostPasswords.slot(mixed, local), HostPasswords.slot(mixed, IP));
+        assertEquals(List.of(local, host.stableOrigin()), host.routes(null));
+    }
+
+    @Test
+    public void protocolAndPortAreExplicitAndHttpIsNeverAnAutomaticFallback() throws Exception {
+        assertEquals(IP, LanEndpoint.build(true, "192.168.1.8", ""));
+        String http = LanEndpoint.build(false, "192.168.1.8", "3081");
+        String custom = LanEndpoint.build(true, "10.1.2.3", "8443");
+        assertEquals("http://192.168.1.8:3081", http);
+        assertEquals("https://10.1.2.3:8443", custom);
+        for (String bad : List.of("0", "-1", "00443", "65536", "3081/a", "443?token=x")) {
+            assertThrows(IllegalArgumentException.class, () -> LanEndpoint.build(true, "10.1.2.3", bad));
+        }
+        for (String bad : List.of("", "192.168.1", "10.5.8.256", "127.0.0.1", "https://10.1.2.3", "8.8.8.8")) {
+            assertThrows(IllegalArgumentException.class, () -> LanEndpoint.build(false, bad, "3081"));
+        }
+        DeviceStore store = new DeviceStore(memoryPreferences(new HashMap<>()));
+        assertTrue(store.save(null, host.withIps("Home", List.of(http, custom, IP))));
+        TrustedDevice mixed = store.load().get(0);
+        assertEquals(List.of(http, custom, IP), mixed.ipOrigins);
+        assertEquals(List.of(LanEndpoint.LOCAL_ORIGIN, custom, IP, host.stableOrigin()), mixed.routes(http));
+        assertThrows(IllegalArgumentException.class, () -> mixed.pageId(http));
+        assertTrue(host.withIps("Home", List.of(http)).routes(null).isEmpty());
+        assertEquals(List.of(custom), host.withIps("Home", List.of(custom)).routes(null));
+    }
+
+    @Test
+    public void rememberedPasswordSurvivesReopenAndIsClearedOnlyForItsHost() throws Exception {
+        String next = "https://10.1.2.3:3081", otherPort = "https://10.1.2.3:8443";
+        String http = "http://10.1.2.3:3081";
+        TrustedDevice device = host.withIps("Home", List.of(IP, next, otherPort, http));
+        TrustedDevice other = read(certificate(true, "keyCertSign")).withIps("Other", List.of(IP));
+        javax.crypto.KeyGenerator generator = javax.crypto.KeyGenerator.getInstance("AES");
+        generator.init(256);
+        javax.crypto.SecretKey key = generator.generateKey();
+        String slot = HostPasswords.slot(device, IP);
+        assertEquals(slot, HostPasswords.slot(device, next));
+        assertNotEquals(slot, HostPasswords.slot(device, otherPort));
+        assertThrows(IllegalArgumentException.class, () -> HostPasswords.slot(device, http));
+        assertThrows(IllegalArgumentException.class, () -> HostPasswords.slot(device, "https://10.1.2.4:3081"));
+        Map<String, String> disk = new HashMap<>();
+        SharedPreferences prefs = memoryPreferences(disk);
+        HostPasswords vault = new HostPasswords(prefs);
+        byte[] example = "fixture-only + 中文".getBytes(StandardCharsets.UTF_8);
+        String sealed = HostPasswords.encrypt(key, slot, example);
+        vault.remember(device, IP, sealed);
+        vault.remember(device, otherPort, HostPasswords.encrypt(key, HostPasswords.slot(device, otherPort), example));
+        vault.remember(other, IP, HostPasswords.encrypt(key, HostPasswords.slot(other, IP), example));
+        assertFalse(disk.toString().contains("fixture-only"));
+        HostPasswords reopened = new HostPasswords(prefs);
+        assertTrue(reopened.has(device, next));
+        assertArrayEquals(example, HostPasswords.decrypt(key, HostPasswords.slot(device, next), disk.get(slot)));
+        assertThrows(GeneralSecurityException.class, () -> HostPasswords.decrypt(key, HostPasswords.slot(other, IP), sealed));
+        assertThrows(GeneralSecurityException.class, () -> HostPasswords.decrypt(key, HostPasswords.slot(device, otherPort), sealed));
+        reopened.pause(device, IP);
+        assertTrue(reopened.paused(device, next));
+        reopened.remember(device, next, HostPasswords.encrypt(key, slot, example));
+        assertFalse(reopened.paused(device, IP));
+        reopened.forget(device);
+        assertFalse(vault.has(device));
+        assertTrue(vault.has(other, IP));
+        assertEquals(1, disk.size());
+    }
+
+    @Test
     public void malformedRowsAndMismatchedCaKeysDoNotBroadenTrust() throws Exception {
         Map<String, String> data = new HashMap<>();
         DeviceStore store = new DeviceStore(memoryPreferences(data));
@@ -228,8 +391,8 @@ public class TrustedDeviceTest {
                     case "getAll" -> Map.copyOf(values);
                     case "contains" -> values.containsKey(args[0]);
                     case "edit" -> proxy;
-                    case "putString" -> {
-                        values.put((String) args[0], (String) args[1]);
+                    case "putString", "putBoolean" -> {
+                        values.put((String) args[0], args[1].toString());
                         yield proxy;
                     }
                     case "remove" -> {

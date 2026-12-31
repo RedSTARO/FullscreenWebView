@@ -8,56 +8,131 @@ import java.security.GeneralSecurityException;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import okio.ByteString;
 
-/** An enrollment has one public CA and one exact origin. Its browser identity is not the IP or CA. */
+/** One public CA per enrollment. The fixed discovery name is derived, never supplied by the user. */
 final class TrustedDevice {
     static final int MAX_CERT_BYTES = 16 * 1024;
     static final int MAX_NAME = 40;
+    static final int MAX_NOTE = 80;
+    static final int MAX_IPS = 12;
     private static final Pattern PEM = Pattern.compile("[ \\t\\r\\n]*-----BEGIN CERTIFICATE-----\\r?\\n"
             + "([A-Za-z0-9+/=\\r\\n]+)\\r?\\n-----END CERTIFICATE-----[ \\t\\r\\n]*");
     private static final Pattern ID = Pattern.compile("[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}");
-    private static final String OCTET = "(0|[1-9][0-9]{0,2})";
-    private static final Pattern IP_ORIGIN = Pattern.compile("https://(10|172|192)\\." + OCTET
-            + "\\." + OCTET + "\\." + OCTET + ":3081");
 
     final String id;
     final String name;
     final String origin;
+    final List<String> ipOrigins;
+    final Map<String, String> notes;
     final X509Certificate ca;
     final String sha256;
     final String encodedCa;
 
     private TrustedDevice(String id, String name, String origin, X509Certificate ca) throws CertificateException {
+        this(id, name, origin, ca, Collections.emptyList(), Collections.emptyMap());
+    }
+
+    private TrustedDevice(String id, String name, String origin, X509Certificate ca, List<String> extra,
+                          Map<String, String> notes)
+            throws CertificateException {
         ByteString der = ByteString.of(ca.getEncoded());
         if (der.size() > MAX_CERT_BYTES) throw new CertificateException("Oversized CA");
         sha256 = der.sha256().hex();
         encodedCa = der.base64();
-        if (!ID.matcher(id).matches() || !validName(name) || !validOrigin(origin)) {
+        if (!ID.matcher(id).matches() || !validName(name) || !(stableOrigin().equals(origin) || LanEndpoint.valid(origin))) {
             throw new IllegalArgumentException("Invalid device");
         }
         this.id = id;
         this.name = name.trim();
         this.origin = origin;
         this.ca = ca;
+        LinkedHashSet<String> ips = new LinkedHashSet<>();
+        if (!origin.equals(stableOrigin())) ips.add(origin);
+        for (String address : extra) {
+            if (!LanEndpoint.valid(address) || !ips.add(address)) {
+                throw new IllegalArgumentException("Invalid or duplicate LAN address");
+            }
+        }
+        if (ips.size() > MAX_IPS || (!ips.isEmpty() && origin.equals(stableOrigin()))) {
+            throw new IllegalArgumentException("Invalid address list");
+        }
+        ipOrigins = Collections.unmodifiableList(new ArrayList<>(ips));
+        Map<String, String> saved = new LinkedHashMap<>();
+        for (String address : ips) {
+            String note = notes.getOrDefault(address, "");
+            if (!validNote(note)) throw new IllegalArgumentException("Invalid address note");
+            if (!note.trim().isEmpty()) saved.put(address, note.trim());
+        }
+        this.notes = Collections.unmodifiableMap(saved);
     }
 
     static TrustedDevice create(String name, String address, X509Certificate ca) throws GeneralSecurityException {
         ca.checkValidity();
         verifyRoot(ca);
+        if (address == null || !address.startsWith("https://")) throw new IllegalArgumentException("Expected HTTPS");
         return new TrustedDevice(UUID.randomUUID().toString(), name, address, ca);
     }
 
     TrustedDevice edit(String name, String address) throws CertificateException {
         ca.checkValidity();
+        if (!validOrigin(address)) throw new IllegalArgumentException("Expected HTTPS");
         String nextId = origin.equals(address) ? id : UUID.randomUUID().toString();
-        return new TrustedDevice(nextId, name, address, ca);
+        return new TrustedDevice(nextId, name, address, ca, Collections.emptyList(), notes);
+    }
+
+    TrustedDevice withIps(String name, List<String> ips) throws CertificateException {
+        return withIps(name, ips, notes);
+    }
+
+    TrustedDevice withIps(String name, List<String> ips, Map<String, String> notes) throws CertificateException {
+        ca.checkValidity();
+        if (ips.contains(stableOrigin())) throw new IllegalArgumentException("Discovery is automatic");
+        // Adding a backup keeps existing sessions. Removal revokes the previous enrollment.
+        String nextId = ips.containsAll(ipOrigins) ? id : UUID.randomUUID().toString();
+        return ips.isEmpty() ? new TrustedDevice(nextId, name, stableOrigin(), ca)
+                : new TrustedDevice(nextId, name, ips.get(0), ca, ips.subList(1, ips.size()), notes);
+    }
+
+    // HTTP bookmarks are explicit browser actions, never candidates for a trusted connection.
+    List<String> routes(String preferred) {
+        List<String> origins = new ArrayList<>();
+        boolean discover = ipOrigins.isEmpty();
+        boolean local = false;
+        for (String route : ipOrigins) {
+            if (!route.startsWith("https://")) continue;
+            if (LanEndpoint.LOCAL_ORIGIN.equals(route)) {
+                local = true;
+                continue; // An explicitly local-only host never needs Wi-Fi or mDNS.
+            }
+            origins.add(route);
+            if (route.endsWith(":" + LanEndpoint.DEFAULT_PORT)) discover = true;
+        }
+        if (discover) origins.add(stableOrigin());
+        if (preferred != null && origins.remove(preferred)) origins.add(0, preferred);
+        // This is not an extra saved IP: the selected CA must authenticate the
+        // local gateway, just as it authenticates a discovered .local address.
+        if (local || discover) origins.add(0, LanEndpoint.LOCAL_ORIGIN);
+        return origins;
+    }
+
+    // This UUID namespaces WebView storage, not authentication. Neither a removed IP nor a
+    // different host using the same IP can inherit this route's page data.
+    String pageId(String route) {
+        if (!routes(null).contains(route)) throw new IllegalArgumentException("Unregistered route");
+        return UUID.nameUUIDFromBytes((id + "\n" + route).getBytes(StandardCharsets.UTF_8)).toString();
     }
 
     static boolean validName(String name) {
@@ -65,15 +140,13 @@ final class TrustedDevice {
                 && name.matches("[^\\p{Cc}\\p{Cf}\\p{Cs}\\p{Zl}\\p{Zp}\\uFFFE\\uFFFF]+");
     }
 
+    static boolean validNote(String note) {
+        return note != null && note.length() <= MAX_NOTE
+                && note.matches("[^\\p{Cc}\\p{Cf}\\p{Cs}\\p{Zl}\\p{Zp}\\uFFFE\\uFFFF]*");
+    }
+
     boolean validOrigin(String address) {
-        if (address == null) return false;
-        if (stableOrigin(sha256).equals(address)) return true;
-        Matcher ip = IP_ORIGIN.matcher(address);
-        if (!ip.matches()) return false;
-        int first = Integer.parseInt(ip.group(1));
-        int second = Integer.parseInt(ip.group(2));
-        if (second > 255 || Integer.parseInt(ip.group(3)) > 255 || Integer.parseInt(ip.group(4)) > 255) return false;
-        return first == 10 || (first == 172 && second >= 16 && second <= 31) || (first == 192 && second == 168);
+        return stableOrigin().equals(address) || (LanEndpoint.valid(address) && address.startsWith("https://"));
     }
 
     private static String stableOrigin(String sha256) {
@@ -124,10 +197,20 @@ final class TrustedDevice {
 
     static TrustedDevice restore(String id, String name, String address, String encodedCa)
             throws GeneralSecurityException {
+        return restore(id, name, address, encodedCa, Collections.emptyList());
+    }
+
+    static TrustedDevice restore(String id, String name, String address, String encodedCa, List<String> extra)
+            throws GeneralSecurityException {
+        return restore(id, name, address, encodedCa, extra, Collections.emptyMap());
+    }
+
+    static TrustedDevice restore(String id, String name, String address, String encodedCa, List<String> extra,
+                                 Map<String, String> notes) throws GeneralSecurityException {
         X509Certificate ca = parseDer(decodeBase64(encodedCa));
         // Expired roots must remain visible for removal. Check dates again before each connection.
         verifyRoot(ca);
-        return new TrustedDevice(id, name, address, ca);
+        return new TrustedDevice(id, name, address, ca, extra, notes);
     }
 
     private static byte[] decodeBase64(String encoded) throws CertificateException {

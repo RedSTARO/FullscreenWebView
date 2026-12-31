@@ -32,27 +32,30 @@ import okhttp3.Response;
 import okhttp3.ResponseBody;
 
 /** One app-owned HTTPS WebView origin per enrollment. It never resolves on the network:
- * only DeviceTransport connects to the real upstream (verified HTTPS/WSS on port 3081). */
+ * only DeviceTransport connects to the real upstream (verified HTTPS/WSS). */
 final class DevicePage implements AutoCloseable {
     static final int TLS_FAILURE = 598, NETWORK_FAILURE = 599;
     final TrustedDevice device;
     final String origin;
+    final String route;
     private final Context context;
     private final DeviceTransport transport;
     private final DeviceRequests requests;
     private final DeviceChannel channel;
     private final AtomicInteger downloading = new AtomicInteger();
     private volatile boolean closed;
+    private volatile boolean loginRequired, loggedOut;
 
     static String origin(String id) { return "https://" + id + ".remotedsh.invalid"; }
 
-    DevicePage(WebView view, TrustedDevice device, DeviceTransport.Session session)
+    DevicePage(WebView view, TrustedDevice device, String route, DeviceTransport.Session session, LanNetwork network)
             throws GeneralSecurityException, IOException {
         this.device = device;
-        this.origin = origin(device.id);
+        this.route = route;
+        this.origin = origin(device.pageId(route));
         context = view.getContext().getApplicationContext();
         view.getSettings().setCacheMode(WebSettings.LOAD_NO_CACHE);
-        transport = new DeviceTransport(device.origin, device.ca, session);
+        transport = new DeviceTransport(route, device.ca, session, network);
         requests = new DeviceRequests(context.getCacheDir());
         try {
             channel = new DeviceChannel(view, origin, transport, requests);
@@ -63,6 +66,19 @@ final class DevicePage implements AutoCloseable {
     }
 
     String startUrl() { return origin + (transport.signedIn() ? "/" : "/__login"); }
+
+    void changeNetwork(LanNetwork network) { transport.changeNetwork(network); }
+
+    void onSessionExpired(Runnable callback) { transport.onSessionExpired(callback); }
+    boolean signedIn() { return !closed && transport.signedIn(); }
+    boolean needsLogin(String url) { return loginRequired && (origin + "/__login").equals(url); }
+    boolean loggedOut() { return loggedOut; }
+
+    boolean login(byte[] password) throws IOException {
+        if (closed || !transport.login(password)) return false;
+        loginRequired = loggedOut = false;
+        return true;
+    }
 
     static String path(String origin, String url) {
         if (!origin.equals(WebAddress.origin(url)) || !url.equals(WebAddress.withoutDshToken(url))) return null;
@@ -78,11 +94,46 @@ final class DevicePage implements AutoCloseable {
         return !closed && path != null && !path.startsWith(DeviceRequests.RESPONSE);
     }
 
+    // DSH mounts static HTML using srcdoc, and interactive HTML using a sandboxed
+    // Blob owned by the device page. These local child URLs have no upstream path.
+    static boolean localPreview(String origin, String url, boolean main) {
+        if (main) return false;
+        if ("about:srcdoc".equals(url) || "about:blank".equals(url)) return true;
+        String prefix = "blob:" + origin + "/";
+        return url.startsWith(prefix) && url.substring(prefix.length()).matches(
+                "[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?:#.*)?");
+    }
+
+    // Markdown may use an external HTTPS <img> rather than the authenticated /api/file
+    // route. Only a browser image load may use WebView's own network stack. It has
+    // neither DeviceTransport's private CookieJar nor the enrolled CA.
+    static boolean externalImage(String url, String method, boolean main, Map<String, String> headers) {
+        if (main || !"GET".equals(method) || !url.startsWith("https://")) return false;
+        HttpUrl parsed = HttpUrl.parse(url);
+        if (parsed == null || !parsed.isHttps() || !parsed.username().isEmpty() || !parsed.password().isEmpty()) return false;
+        String host = parsed.host();
+        if (host.endsWith(".")) host = host.substring(0, host.length() - 1);
+        if (!host.contains(".") || host.endsWith(".invalid") || host.endsWith(".local")
+                || host.endsWith(".localhost") || host.matches("[0-9.]+")) return false;
+        String dest = null, accept = null;
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            String name = entry.getKey();
+            if ("Cookie".equalsIgnoreCase(name) || "Authorization".equalsIgnoreCase(name)) return false;
+            if ("Sec-Fetch-Dest".equalsIgnoreCase(name)) dest = entry.getValue();
+            if ("Accept".equalsIgnoreCase(name)) accept = entry.getValue();
+        }
+        return dest != null ? "image".equalsIgnoreCase(dest)
+                : accept != null && accept.trim().regionMatches(true, 0, "image/", 0, 6);
+    }
+
     WebResourceResponse intercept(WebResourceRequest request) {
         String method = request.getMethod();
-        String target = path(origin, request.getUrl().toString());
+        String url = request.getUrl().toString();
         boolean main = request.isForMainFrame();
         boolean get = "GET".equals(method);
+        if (!closed && get && localPreview(origin, url, main)) return null;
+        String target = path(origin, url);
+        if (!closed && target == null && externalImage(url, method, main, request.getRequestHeaders())) return null;
         if (closed || target == null || (!get && !"HEAD".equals(method))) return empty(403);
         String id = null;
         Response response = null;
@@ -104,6 +155,15 @@ final class DevicePage implements AutoCloseable {
             response = call.execute();
             if (closed) return empty(403);
             int status = response.code();
+            if (main && get && "/__login".equals(target) && status == 200) {
+                // Render the credential prompt natively. Neither the password nor the
+                // remember choice is exposed to the page's scripts or to its storage.
+                loginRequired = true;
+                return empty(200);
+            }
+            if ("/__logout".equals(target) && status == 303 && "/__login".equals(response.header("Location"))) {
+                loggedOut = true;
+            }
             if (status >= 300 && status < 400) {
                 // Android's WebResourceResponse cannot represent a redirect. Only synthesize
                 // the gateway's two known login transitions; never open a Location URL.
@@ -139,22 +199,7 @@ final class DevicePage implements AutoCloseable {
         MediaType type = body.contentType();
         String mime = type == null ? "application/octet-stream" : type.type() + "/" + type.subtype();
         String encoding = type == null || type.charset() == null ? null : type.charset().name();
-        Map<String, String> headers = new LinkedHashMap<>();
-        // Never surface session, transport, redirect or cross-origin permission headers to JS.
-        for (String name : new String[]{"Content-Type", "Content-Length", "Content-Disposition",
-                "Content-Range", "Accept-Ranges", "X-Content-Type-Options", "Content-Security-Policy",
-                "Cross-Origin-Opener-Policy", "Cross-Origin-Embedder-Policy", "Permissions-Policy"}) {
-            String value = response.header(name);
-            if (value != null) headers.put(name, value);
-        }
-        headers.put("Cache-Control", "no-store");
-        if (main) {
-            // Keep the WebView interceptor authoritative. No persistent service worker, native
-            // form submission, or direct WebSocket outside the authenticated app channel.
-            String policy = "worker-src blob:; connect-src 'self' blob: data:; form-action 'none'; base-uri 'self'";
-            String previous = headers.get("Content-Security-Policy");
-            headers.put("Content-Security-Policy", previous == null ? policy : previous + ", " + policy);
-        }
+        Map<String, String> headers = responseHeaders(response, id != null, main);
         InputStream stream = new FilterInputStream(body.byteStream()) {
             @Override public void close() throws IOException {
                 try { super.close(); }
@@ -163,6 +208,35 @@ final class DevicePage implements AutoCloseable {
         };
         return new WebResourceResponse(mime, encoding, response.code(), response.isSuccessful() ? "OK" : "Error",
                 headers, stream);
+    }
+
+    static Map<String, String> responseHeaders(Response response, boolean bridged, boolean main) {
+        Map<String, String> headers = new LinkedHashMap<>();
+        // Never surface session, transport, redirect or cross-origin permission headers to JS.
+        for (String name : new String[]{"Content-Type", "Content-Length", "Content-Disposition",
+                "Content-Range", "Accept-Ranges", "X-Content-Type-Options", "Content-Security-Policy",
+                "Cross-Origin-Opener-Policy", "Cross-Origin-Embedder-Policy", "Permissions-Policy"}) {
+            String value = response.header(name);
+            if (value != null) headers.put(name, value);
+        }
+        // WebView can synthesize a bare Content-Type from mimeType and combine it
+        // with our header. Fetch then sees an ambiguous media type or no boundary.
+        // Carry the original field once, separately, only for one-shot RPC reads.
+        String contentType = headers.get("Content-Type");
+        if (bridged && !main && contentType != null
+                && "multipart/form-data".equalsIgnoreCase(contentType.split(";", 2)[0].trim())) {
+            headers.put("X-RemoteDSH-Multipart", headers.remove("Content-Type"));
+        }
+        headers.put("Cache-Control", "no-store");
+        if (main) {
+            headers.put("Referrer-Policy", "no-referrer");
+            // Keep the WebView interceptor authoritative. No persistent service worker, native
+            // form submission, or direct WebSocket outside the authenticated app channel.
+            String policy = "worker-src blob:; connect-src 'self' blob: data:; form-action 'none'; base-uri 'self'";
+            String previous = headers.get("Content-Security-Policy");
+            headers.put("Content-Security-Policy", previous == null ? policy : previous + ", " + policy);
+        }
+        return headers;
     }
 
     private static WebResourceResponse navigate(String path) {
@@ -232,6 +306,7 @@ final class DevicePage implements AutoCloseable {
 
     @Override public void close() {
         closed = true;
+        transport.onSessionExpired(() -> {});
         try { channel.close(); } finally { transport.close(); }
     }
 }

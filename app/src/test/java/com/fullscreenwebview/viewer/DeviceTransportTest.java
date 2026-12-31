@@ -18,6 +18,7 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.KeyStore;
@@ -31,9 +32,11 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import javax.net.ssl.KeyManagerFactory;
+import javax.net.SocketFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLPeerUnverifiedException;
@@ -55,6 +58,7 @@ public class DeviceTransportTest {
     private static final String SECOND = COOKIE + "Y".repeat(43);
     private static final String FLAGS = "; HttpOnly; SameSite=Lax; Path=/; Secure; Max-Age=43200";
     private static final Map<String, String> NONE = Collections.emptyMap();
+    private static final String DISCOVERY = "remotedsh-0123456789ab.local";
     private static X509Certificate a, b;
 
     @ClassRule public static final TemporaryFolder TLS = TemporaryFolder.builder().assureDeletion().build();
@@ -82,7 +86,8 @@ public class DeviceTransportTest {
         openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", name + ".key",
                 "-out", "req.csr", "-subj", ip == null ? "/CN=intermediate" : "/CN=127.0.0.1");
         String ext = ip == null ? "basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign\n"
-                : "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:" + ip + "\n";
+                : "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:"
+                        + ip + ",DNS:" + DISCOVERY + "\n";
         Files.write(new File(TLS.getRoot(), "ext.cnf").toPath(), ext.getBytes(StandardCharsets.US_ASCII));
         openssl("x509", "-req", "-in", "req.csr", "-CA", issuer + ".pem", "-CAkey", issuer + ".key", "-CAcreateserial",
                 "-days", name.equals("expired") ? "0" : "1", "-extfile", "ext.cnf", "-out", name + ".pem");
@@ -158,6 +163,28 @@ public class DeviceTransportTest {
         return new MockResponse().setResponseCode(303).setHeader("Location", "/__login");
     }
 
+    @Test public void addressSelectionSkipsWrongCaAndDoesNotSendCredentials() throws Exception {
+        try (MockWebServer stale = server("beta"); MockWebServer current = server("alpha")) {
+            stale.enqueue(new MockResponse().setHeader("Content-Type", "text/html"));
+            current.enqueue(new MockResponse().setHeader("Content-Type", "text/html; charset=utf-8"));
+            okhttp3.OkHttpClient client = DeviceTransport.verifiedClient(a).build();
+            try {
+                assertEquals(origin(current), DeviceRoutes.firstAvailable(client,
+                        List.of(origin(stale), origin(current)), true));
+                RecordedRequest request = received(current);
+                assertEquals("HEAD", request.getMethod());
+                assertEquals("/__login", request.getPath());
+                assertNull(request.getHeader("Cookie"));
+                assertNull(request.getHeader("Authorization"));
+                assertEquals(0, stale.getRequestCount());
+            } finally {
+                client.dispatcher().cancelAll();
+                client.connectionPool().evictAll();
+                client.dispatcher().executorService().shutdown();
+            }
+        }
+    }
+
     @Test public void trustsOnlyTheSelectedRootEvenForMatchingSubjects() throws Exception {
         try (MockWebServer alpha = server("alpha"); MockWebServer beta = server("beta");
              DeviceTransport first = new DeviceTransport(origin(alpha), a);
@@ -173,6 +200,160 @@ public class DeviceTransportTest {
         }
     }
 
+    private static LanNetwork wifi(AtomicInteger lookups) {
+        return new LanNetwork(SocketFactory.getDefault(), host -> {
+            if (!DISCOVERY.equals(host)) throw new UnknownHostException();
+            lookups.incrementAndGet();
+            return List.of(InetAddress.getByName("127.0.0.1"));
+        });
+    }
+
+    @Test public void localGatewayUsesSystemSocketsAcrossWifiChangesWithVerifiedLoginAndWss() throws Exception {
+        // Test-only ephemeral loopback port. Production candidates are constrained by LanEndpoint.
+        try (MockWebServer server = server("alpha")) {
+            String route = origin(server);
+            LanNetwork broken = new LanNetwork(SocketFactory.getDefault(), host -> { throw new UnknownHostException(); });
+            okhttp3.OkHttpClient probe = broken.bind(DeviceTransport.verifiedClient(a)).build();
+            try {
+                server.enqueue(new MockResponse().setHeader("Content-Type", "text/html"));
+                assertEquals(route, DeviceRoutes.firstAvailable(probe, List.of(route), false));
+                RecordedRequest head = received(server);
+                assertEquals("HEAD", head.getMethod());
+                assertNull(head.getHeader("Cookie"));
+                assertNull(head.getHeader("Authorization"));
+            } finally {
+                probe.connectionPool().evictAll();
+                probe.dispatcher().executorService().shutdown();
+            }
+            try (DeviceTransport transport = new DeviceTransport(route, a, null, broken)) {
+                server.enqueue(signedIn(FIRST));
+                assertTrue(transport.login("test-only".getBytes(StandardCharsets.UTF_8)));
+                assertEquals("/__login", received(server).getPath());
+                CountDownLatch opened = new CountDownLatch(1), echoed = new CountDownLatch(1);
+                server.enqueue(new MockResponse().withWebSocketUpgrade(new WebSocketListener() {
+                    @Override public void onMessage(WebSocket ws, String text) { ws.send(text); }
+                }));
+                WebSocket socket = transport.socket(new WebSocketListener() {
+                    @Override public void onOpen(WebSocket ws, Response response) { opened.countDown(); }
+                    @Override public void onMessage(WebSocket ws, String text) {
+                        if ("still-open".equals(text)) echoed.countDown();
+                    }
+                });
+                assertTrue(opened.await(3, TimeUnit.SECONDS));
+                assertEquals(FIRST, received(server).getHeader("Cookie"));
+                Call pending = get(transport, "/");
+                transport.changeNetwork(wifi(new AtomicInteger()));
+                transport.changeNetwork(LanNetwork.SYSTEM);
+                assertFalse(pending.isCanceled());
+                assertTrue(socket.send("still-open"));
+                assertTrue(echoed.await(3, TimeUnit.SECONDS));
+                server.enqueue(new MockResponse());
+                assertEquals(200, execute(pending));
+                assertEquals(FIRST, received(server).getHeader("Cookie"));
+            }
+        }
+    }
+
+    @Test public void wrongLocalCaNeverAuthenticatesNorBlocksLanDiscoveryOrOfflineRetry() throws Exception {
+        try (MockWebServer local = server("beta"); MockWebServer remote = server("alpha")) {
+            String lan = "https://" + DISCOVERY + ":" + remote.getPort();
+            AtomicInteger lookups = new AtomicInteger();
+            okhttp3.OkHttpClient probe = wifi(lookups).bind(DeviceTransport.verifiedClient(a)).build();
+            try {
+                assertNull(DeviceRoutes.firstAvailable(probe, List.of(origin(local)), false));
+                assertThrows(SSLException.class, () -> DeviceRoutes.firstAvailable(probe, List.of(origin(local)), true));
+                remote.enqueue(new MockResponse().setHeader("Content-Type", "text/html"));
+                assertEquals(lan, DeviceRoutes.firstAvailable(probe, List.of(origin(local), lan), false));
+                assertEquals(1, lookups.get());
+                assertNull(received(remote).getHeader("Cookie"));
+                assertEquals(0, local.getRequestCount());
+            } finally {
+                probe.connectionPool().evictAll();
+                probe.dispatcher().executorService().shutdown();
+            }
+        }
+    }
+
+    @Test public void localNameUsesSelectedWifiForProbeAndHttpsWithoutChangingAuthority() throws Exception {
+        AtomicInteger lookups = new AtomicInteger();
+        LanNetwork wifi = wifi(lookups);
+        try (MockWebServer server = server("alpha")) {
+            String origin = "https://" + DISCOVERY + ":" + server.getPort();
+            server.enqueue(new MockResponse().setHeader("Content-Type", "text/html"));
+            okhttp3.OkHttpClient probe = wifi.bind(DeviceTransport.verifiedClient(a)).build();
+            try {
+                assertEquals(origin, DeviceRoutes.firstAvailable(probe, List.of(origin), false));
+                RecordedRequest head = received(server);
+                assertEquals("HEAD", head.getMethod());
+                assertNull(head.getHeader("Cookie"));
+                assertEquals(1, lookups.get());
+            } finally {
+                probe.connectionPool().evictAll();
+                probe.dispatcher().executorService().shutdown();
+            }
+            try (DeviceTransport transport = new DeviceTransport(origin, a, null, wifi)) {
+                server.enqueue(new MockResponse());
+                assertEquals(200, execute(get(transport, "/")));
+                assertEquals(DISCOVERY + ":" + server.getPort(), received(server).getHeader("Host"));
+                assertEquals(2, lookups.get());
+            }
+        }
+    }
+
+    @Test public void networkHandoffCancelsOldStreamsAndReopensMuxWithoutReplayingWrites() throws Exception {
+        AtomicInteger original = new AtomicInteger(), restored = new AtomicInteger();
+        LanNetwork first = wifi(original), next = wifi(restored);
+        LanNetwork unavailable = new LanNetwork(SocketFactory.getDefault(), host -> { throw new UnknownHostException(); });
+        try (MockWebServer server = server("alpha");
+             DeviceTransport transport = new DeviceTransport("https://" + DISCOVERY + ":" + server.getPort(), a, null, first)) {
+            server.enqueue(signedIn(FIRST));
+            assertEquals(303, execute(login(transport)));
+            assertEquals("/__login", received(server).getPath());
+            server.enqueue(new MockResponse().withWebSocketUpgrade(new WebSocketListener() {}));
+            CountDownLatch opened = new CountDownLatch(1), stopped = new CountDownLatch(1);
+            transport.socket(new WebSocketListener() {
+                @Override public void onOpen(WebSocket ws, Response response) { opened.countDown(); }
+                @Override public void onFailure(WebSocket ws, Throwable error, Response response) { stopped.countDown(); }
+            });
+            assertTrue(opened.await(3, TimeUnit.SECONDS));
+            assertEquals(FIRST, received(server).getHeader("Cookie"));
+            server.enqueue(new MockResponse().setBody(": ping\n\n").setBodyDelay(1, TimeUnit.SECONDS));
+            Call events = get(transport, "/plugins/events");
+            try (Response ignored = events.execute()) {
+                assertEquals("/plugins/events", received(server).getPath());
+                Call write = transport.call("POST", "/api/submit", NONE, RequestBody.create(new byte[]{1}));
+                server.enqueue(new MockResponse().setHeadersDelay(1, TimeUnit.SECONDS));
+                FutureTask<IOException> submitted = new FutureTask<>(() -> assertThrows(IOException.class, () -> execute(write)));
+                new Thread(submitted).start();
+                assertEquals("/api/submit", received(server).getPath());
+                transport.changeNetwork(first);
+                assertFalse(write.isCanceled());
+                assertFalse(events.isCanceled());
+                transport.changeNetwork(unavailable);
+                assertTrue(stopped.await(3, TimeUnit.SECONDS));
+                assertTrue(events.isCanceled());
+                assertTrue(write.isCanceled());
+                assertNotNull(submitted.get(3, TimeUnit.SECONDS));
+                assertTrue(transport.signedIn());
+                assertThrows(UnknownHostException.class, () -> execute(get(transport, "/")));
+                assertThrows(IOException.class, () -> execute(write.clone()));
+            }
+            transport.changeNetwork(next);
+            server.enqueue(new MockResponse().withWebSocketUpgrade(new WebSocketListener() {}));
+            CountDownLatch online = new CountDownLatch(1);
+            transport.socket(new WebSocketListener() {
+                @Override public void onOpen(WebSocket ws, Response response) { online.countDown(); }
+            });
+            assertTrue(online.await(3, TimeUnit.SECONDS));
+            RecordedRequest mux = received(server);
+            assertEquals("/api/remote.mux", mux.getPath());
+            assertEquals(FIRST, mux.getHeader("Cookie"));
+            assertEquals(1, restored.get());
+            assertEquals(5, server.getRequestCount());
+            assertTrue(transport.signedIn());
+        }
+    }
+
     @Test public void rejectsWrongIpExpiredLeafAndOtherwiseValidIntermediate() throws Exception {
         for (String name : List.of("mismatch", "expired", "indirect")) {
             try (MockWebServer server = server(name); DeviceTransport transport = new DeviceTransport(origin(server), a)) {
@@ -180,6 +361,34 @@ public class DeviceTransportTest {
                 SSLException error = assertThrows(SSLException.class, () -> execute(get(transport, "/")));
                 if (name.equals("mismatch")) assertTrue(error instanceof SSLPeerUnverifiedException);
             }
+        }
+    }
+
+    @Test public void nativeLoginRequiresFreshSessionAndDoesNotReplayExpiredRequest() throws Exception {
+        try (MockWebServer server = server("alpha"); DeviceTransport transport = new DeviceTransport(origin(server), a)) {
+            byte[] password = "fixture + & 中文".getBytes(StandardCharsets.UTF_8);
+            server.enqueue(new MockResponse().setResponseCode(401));
+            assertFalse(transport.login(password));
+            RecordedRequest first = received(server);
+            assertEquals("POST", first.getMethod());
+            assertEquals("/__login", first.getPath());
+            assertEquals("password=fixture + & 中文", java.net.URLDecoder.decode(first.getBody().readUtf8(), "UTF-8"));
+            server.enqueue(signedIn(FIRST));
+            assertTrue(transport.login(password));
+            received(server);
+            server.enqueue(new MockResponse().setResponseCode(303).setHeader("Location", "/"));
+            assertThrows(IOException.class, () -> transport.login(password));
+            received(server);
+            CountDownLatch expired = new CountDownLatch(1);
+            transport.onSessionExpired(expired::countDown);
+            server.enqueue(new MockResponse().setResponseCode(401));
+            assertEquals(401, execute(get(transport, "/plugins/events")));
+            assertEquals(0, expired.getCount());
+            assertFalse(transport.signedIn());
+            assertEquals(4, server.getRequestCount());
+            server.enqueue(signedIn(SECOND));
+            assertTrue(transport.login(password));
+            assertEquals(5, server.getRequestCount());
         }
     }
 
@@ -353,6 +562,51 @@ public class DeviceTransportTest {
         }
     }
 
+    @Test public void chatFileUsesSameAuthenticatedPathWithCurrentVersion() throws Exception {
+        try (MockWebServer server = server("alpha"); DeviceTransport transport = new DeviceTransport(origin(server), a)) {
+            server.enqueue(signedIn(FIRST));
+            assertEquals(303, execute(login(transport)));
+            received(server);
+            String request = "/api/file?path=%2Ftmp%2F%E5%B0%81%E9%9D%A2%20A%2BB.png&load=27";
+            String location = "?path=%2Ftmp%2F%E5%B0%81%E9%9D%A2+A%2BB.png&v=1%3A9%2B2";
+            server.enqueue(new MockResponse().setResponseCode(302).setHeader("Location", location));
+            byte[] png = {(byte) 137, 80, 78, 71, 13, 10, 26, 10};
+            server.enqueue(new MockResponse().setHeader("Content-Type", "image/png")
+                    .setBody(new okio.Buffer().write(png)));
+            try (Response image = get(transport, request).execute()) {
+                assertEquals(200, image.code());
+                assertEquals("image/png", image.header("Content-Type"));
+                org.junit.Assert.assertArrayEquals(png, image.body().bytes());
+            }
+            assertEquals(request, received(server).getPath());
+            RecordedRequest versioned = received(server);
+            assertEquals("GET", versioned.getMethod());
+            assertEquals(FIRST, versioned.getHeader("Cookie"));
+            assertEquals("/api/file", versioned.getRequestUrl().encodedPath());
+            assertEquals("/tmp/封面 A+B.png", versioned.getRequestUrl().queryParameter("path"));
+            assertEquals("1:9+2", versioned.getRequestUrl().queryParameter("v"));
+            assertEquals(2, versioned.getRequestUrl().querySize());
+        }
+    }
+
+    @Test public void chatFileRejectsOtherDestinationsAndLimitsVersionHops() throws Exception {
+        try (MockWebServer server = server("alpha"); DeviceTransport transport = new DeviceTransport(origin(server), a)) {
+            String path = "/api/file?path=%2Fa.jpg&load=7";
+            for (String target : List.of("?path=%2Fb.jpg&v=1", "?path=%2Fa.jpg&v=1&extra=1",
+                    "?path=%2Fa.jpg&v=", "?path=%2Fa.jpg&v=1#fragment", "/__logout", "//other.invalid/api/file",
+                    "https://other.invalid/api/file?path=%2Fa.jpg&v=1")) {
+                server.enqueue(new MockResponse().setResponseCode(302).setHeader("Location", target));
+                assertEquals(302, execute(get(transport, path)));
+                assertEquals(path, received(server).getPath());
+            }
+            for (int i = 1; i <= 2; i++) server.enqueue(new MockResponse().setResponseCode(302)
+                    .setHeader("Location", "?path=%2Fa.jpg&v=" + i));
+            assertEquals(302, execute(transport.call("HEAD", path, NONE, null)));
+            assertEquals("HEAD", received(server).getMethod());
+            assertEquals("HEAD", received(server).getMethod());
+        }
+    }
+
     @Test public void neverFollowsRedirectsIncludingDowngrades() throws Exception {
         try (MockWebServer server = server("alpha"); MockWebServer other = server("alpha");
              DeviceTransport transport = new DeviceTransport(origin(server), a)) {
@@ -385,6 +639,8 @@ public class DeviceTransportTest {
             RecordedRequest request = received(server);
             assertTrue(socket.request().url().isHttps());
             assertEquals("/api/remote.mux", request.getPath());
+            assertEquals("1", request.getHeader(SocketText.HEADER));
+            assertNull(upgrade.get().header(SocketText.HEADER)); // Existing server without the extension.
             assertEquals(origin(server), request.getHeader("Origin"));
             assertEquals(FIRST, request.getHeader("Cookie"));
             assertNull(upgrade.get().request().header("Cookie"));

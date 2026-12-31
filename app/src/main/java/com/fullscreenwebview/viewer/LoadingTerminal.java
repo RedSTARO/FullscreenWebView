@@ -45,9 +45,9 @@ final class LoadingTerminal {
         parent.addView(overlay);
     }
 
-    void show(String url) {
+    void show(String name) {
         title.setText(R.string.terminal_loading);
-        setTarget(url);
+        target.setText(name);
         retry.setVisibility(View.GONE);
         settings.setVisibility(View.GONE);
         progressBar.setIndeterminate(false);
@@ -56,35 +56,11 @@ final class LoadingTerminal {
         reveal();
     }
 
-    void showProbe(int count) {
-        title.setText(R.string.terminal_probe_title);
-        target.setText(overlay.getResources().getString(R.string.terminal_probe_count, count));
-        target.setVisibility(View.VISIBLE);
-        retry.setVisibility(View.GONE);
-        settings.setVisibility(View.GONE);
-        progressBar.setIndeterminate(true);
-        percent.setVisibility(View.GONE);
-        status.setText(R.string.terminal_probe_status);
-        statusRes = 0;
-        reveal();
-    }
-
-    void showProbeFailure() {
-        showError(overlay.getResources().getText(R.string.terminal_probe_failure));
-    }
-
     private void reveal() {
         if (overlay.getVisibility() != View.VISIBLE) {
             overlay.setVisibility(View.VISIBLE);
             overlay.requestApplyInsets();
         }
-    }
-
-    void setTarget(String url) {
-        // Show the origin rather than exposing tokens or other sensitive URL data.
-        String origin = WebAddress.origin(url);
-        target.setVisibility(origin == null ? View.GONE : View.VISIBLE);
-        if (origin != null) target.setText(overlay.getResources().getString(R.string.terminal_target, origin));
     }
 
     boolean isLoading() {
